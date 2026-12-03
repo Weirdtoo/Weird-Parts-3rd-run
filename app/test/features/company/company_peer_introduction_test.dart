@@ -982,8 +982,15 @@ void main() {
         name: 'Crew',
         pin: _selectedPin,
       );
-      await provisionInitialUser(issuer, dense, crew.userId);
-      await provisionInitialUser(issuer, sparse, crew.userId);
+      for (final (label, member) in [('dense', dense), ('sparse', sparse)]) {
+        final clock = Stopwatch()..start();
+        debugPrintSynchronously('Roster user provisioning: $label started');
+        await provisionInitialUser(issuer, member, crew.userId);
+        debugPrintSynchronously(
+          'Roster user provisioning: $label complete, '
+          'ms=${clock.elapsedMilliseconds}',
+        );
+      }
       await issuer.signInUser(crew.userId, _selectedPin);
       await dense.signInUser(crew.userId, _selectedPin);
       await sparse.signInUser(crew.userId, _selectedPin);

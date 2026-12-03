@@ -167,22 +167,44 @@ void _validateJoinIssuerPins(Object? raw) {
   }
 }
 
-Future<String> _issuerLedgerWitness(AppDatabase db) async {
-  final values = <String, Object?>{};
-  for (final table in [
-    'company_membership_certificates',
-    'company_join_requests',
-    'company_join_events',
-  ]) {
-    final rows = await db.customSelect('SELECT * FROM "$table"').get();
-    if (rows.length > (table == 'company_join_events' ? 1152 : 128)) {
+typedef _IssuerLedgerRows = ({
+  List<QueryRow> certificates,
+  List<QueryRow> requests,
+  List<QueryRow> events,
+});
+
+Future<_IssuerLedgerRows> _readIssuerLedgerRows(AppDatabase db) {
+  Future<List<QueryRow>> read(String table, int capacity) async {
+    final rows = await db
+        .customSelect('SELECT * FROM "$table" LIMIT ${capacity + 1}')
+        .get();
+    if (rows.length > capacity) {
       throw const CompanyBootstrapRefusal('Issuer ledger capacity reached');
     }
-    values[table] = rows.map((r) => _securityCanonical(r.data)).toList()
-      ..sort();
+    return rows;
   }
-  return _joinDigest(values);
+
+  Future<_IssuerLedgerRows> snapshot() async => (
+    certificates: await read('company_membership_certificates', 128),
+    requests: await read('company_join_requests', 128),
+    events: await read('company_join_events', 1152),
+  );
+
+  return db.hasCallerTransaction ? snapshot() : db.transaction(snapshot);
 }
+
+String _issuerLedgerDigest(_IssuerLedgerRows rows) {
+  List<String> canonical(List<QueryRow> table) =>
+      table.map((row) => _securityCanonical(row.data)).toList()..sort();
+  return _joinDigest({
+    'company_membership_certificates': canonical(rows.certificates),
+    'company_join_requests': canonical(rows.requests),
+    'company_join_events': canonical(rows.events),
+  });
+}
+
+Future<String> _issuerLedgerWitness(AppDatabase db) async =>
+    _issuerLedgerDigest(await _readIssuerLedgerRows(db));
 
 Future<String> _joinStateWitness(
   AppDatabase db,
@@ -221,21 +243,38 @@ Future<void> _validateIssuerLedger(
   CompanyTrustAnchor trust,
 ) async {
   final pins = Map<String, Object?>.from(custody.values['enrollment'] as Map);
+  final ledger = await _readIssuerLedgerRows(db);
   if (pins['pending'] == null &&
-      pins['ledger'] != await _issuerLedgerWitness(db)) {
+      pins['ledger'] != _issuerLedgerDigest(ledger)) {
     throw const CompanyBootstrapRefusal(
       'Issuer ledger differs from protected commitment',
     );
   }
   final rows =
-      await (db.select(db.companyMembershipCertificates)
-            ..where((t) => t.issuerDeviceId.equals(custody.device))
-            ..orderBy([(t) => OrderingTerm.asc(t.issuerSequence)]))
-          .get();
-  if (rows.length != pins['sequence'] || rows.length > 128) {
+      ledger.certificates
+          .map((row) => db.companyMembershipCertificates.map(row.data))
+          .where((row) => row.issuerDeviceId == custody.device)
+          .toList()
+        ..sort(
+          (left, right) => left.issuerSequence.compareTo(right.issuerSequence),
+        );
+  if (rows.length != pins['sequence']) {
     throw const CompanyBootstrapRefusal(
       'Issuer history differs from protected sequence',
     );
+  }
+  final requests = {
+    for (final row in ledger.requests.map(
+      (row) => db.companyJoinRequests.map(row.data),
+    ))
+      row.requestId: row,
+  };
+  final issuanceEvents = <String, List<CompanyJoinEvent>>{};
+  for (final raw in ledger.events) {
+    final event = db.companyJoinEvents.map(raw.data);
+    if (event.kind == 'issuance') {
+      (issuanceEvents[event.requestId] ??= []).add(event);
+    }
   }
   final authority = await _membershipAuthority(db, trust);
   String? previous;
@@ -256,9 +295,10 @@ Future<void> _validateIssuerLedger(
         row.companyId != custody.company) {
       throw const CompanyBootstrapRefusal('Issuer certificate chain differs');
     }
-    final request = await (db.select(
-      db.companyJoinRequests,
-    )..where((t) => t.requestId.equals(body['request'] as String))).getSingle();
+    final request = requests[body['request']];
+    if (request == null) {
+      throw const CompanyBootstrapRefusal('Issuer request evidence missing');
+    }
     final signed = Map<String, Object?>.from(
       jsonDecode(request.requestBytes) as Map,
     );
@@ -276,18 +316,11 @@ Future<void> _validateIssuerLedger(
         requestBody['generation'] != request.recipientGeneration) {
       throw const CompanyBootstrapRefusal('Issuer request evidence differs');
     }
-    final events =
-        await (db.select(db.companyJoinEvents)
-              ..where(
-                (t) =>
-                    t.requestId.equals(request.requestId) &
-                    t.kind.equals('issuance'),
-              )
-              ..orderBy([(t) => OrderingTerm.asc(t.ordinal)]))
-            .get();
-    if (events.isEmpty || events.length > 8) {
+    final events = issuanceEvents[request.requestId];
+    if (events == null || events.isEmpty || events.length > 8) {
       throw const CompanyBootstrapRefusal('Issuer evidence missing');
     }
+    events.sort((left, right) => left.ordinal.compareTo(right.ordinal));
     for (var j = 0; j < events.length; j++) {
       final event = events[j];
       final evidence = _joinObject(jsonDecode(event.evidenceBytes), {
