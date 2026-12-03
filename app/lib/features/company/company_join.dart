@@ -173,6 +173,64 @@ typedef _IssuerLedgerRows = ({
   List<QueryRow> events,
 });
 
+final _issuerLedgerDigestMemos = Expando<_IssuerLedgerDigestMemo>();
+
+final class _IssuerLedgerDigestMemo {
+  _IssuerLedgerDigestMemo(this.tables, this.digest);
+
+  final List<List<Map<String, Object?>>> tables;
+  final String digest;
+
+  static _IssuerLedgerDigestMemo? capture(
+    List<List<QueryRow>> tables,
+    String digest,
+  ) {
+    const maxCodeUnits = 8 * 1024 * 1024;
+    var codeUnits = 0;
+    final snapshot = <List<Map<String, Object?>>>[];
+    for (final table in tables) {
+      final rows = <Map<String, Object?>>[];
+      for (final row in table) {
+        for (final entry in row.data.entries) {
+          final value = entry.value;
+          codeUnits += entry.key.length;
+          if (value is String) {
+            codeUnits += value.length;
+          } else if (value != null && value is! int) {
+            return null;
+          }
+          if (codeUnits > maxCodeUnits) return null;
+        }
+        rows.add(Map<String, Object?>.unmodifiable(row.data));
+      }
+      snapshot.add(rows);
+    }
+    return _IssuerLedgerDigestMemo(snapshot, digest);
+  }
+
+  bool matches(List<List<QueryRow>> current) {
+    for (var table = 0; table < tables.length; table++) {
+      final cachedRows = tables[table];
+      final currentRows = current[table];
+      if (cachedRows.length != currentRows.length) return false;
+      for (var row = 0; row < cachedRows.length; row++) {
+        final cached = cachedRows[row];
+        final fresh = currentRows[row].data;
+        if (cached.length != fresh.length) return false;
+        for (final entry in cached.entries) {
+          final value = fresh[entry.key];
+          if (value.runtimeType != entry.value.runtimeType ||
+              value != entry.value ||
+              (value == null && !fresh.containsKey(entry.key))) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+}
+
 Future<_IssuerLedgerRows> _readIssuerLedgerRows(AppDatabase db) {
   Future<List<QueryRow>> read(String table, int capacity) async {
     final rows = await db
@@ -193,18 +251,29 @@ Future<_IssuerLedgerRows> _readIssuerLedgerRows(AppDatabase db) {
   return db.hasCallerTransaction ? snapshot() : db.transaction(snapshot);
 }
 
-String _issuerLedgerDigest(_IssuerLedgerRows rows) {
+String _issuerLedgerDigest(AppDatabase db, _IssuerLedgerRows rows) {
+  final tables = [rows.certificates, rows.requests, rows.events];
+  final memo = _issuerLedgerDigestMemos[db];
+  // Every caller still reads a fresh SQL snapshot. Reuse only the hashing
+  // work, so protected commitment checks stay at their existing boundaries.
+  if (memo != null && memo.matches(tables)) return memo.digest;
+
   List<String> canonical(List<QueryRow> table) =>
       table.map((row) => _securityCanonical(row.data)).toList()..sort();
-  return _joinDigest({
+  final digest = _joinDigest({
     'company_membership_certificates': canonical(rows.certificates),
     'company_join_requests': canonical(rows.requests),
     'company_join_events': canonical(rows.events),
   });
+  _issuerLedgerDigestMemos[db] = _IssuerLedgerDigestMemo.capture(
+    tables,
+    digest,
+  );
+  return digest;
 }
 
 Future<String> _issuerLedgerWitness(AppDatabase db) async =>
-    _issuerLedgerDigest(await _readIssuerLedgerRows(db));
+    _issuerLedgerDigest(db, await _readIssuerLedgerRows(db));
 
 Future<String> _joinStateWitness(
   AppDatabase db,
@@ -246,7 +315,7 @@ Future<void> _validateIssuerLedger(
   final pins = Map<String, Object?>.from(custody.values['enrollment'] as Map);
   final ledger = await _readIssuerLedgerRows(db);
   final ledgerDigest = pins['pending'] == null
-      ? _issuerLedgerDigest(ledger)
+      ? _issuerLedgerDigest(db, ledger)
       : null;
   if (ledgerDigest != null && pins['ledger'] != ledgerDigest) {
     throw const CompanyBootstrapRefusal(

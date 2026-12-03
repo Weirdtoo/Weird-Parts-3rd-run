@@ -331,18 +331,26 @@ void main() {
   });
 
   test(
-    'settled issuer reuse refuses a changed ledger at the same row count',
+    'settled issuer reuse refuses same-length changed ledger evidence',
     () async {
       final f = await JoinFixture.create();
       await activateFixtureB(f);
       expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
       expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
       final protected = Map.of(f.aStore.states);
-      expect(
-        await f.aDb.customUpdate(
-          "UPDATE company_join_events SET evidence_bytes = '{}' WHERE ordinal = 1",
-        ),
-        1,
+      final original = await sqlSnapshot(f.aDb);
+      final event = await f.aDb
+          .customSelect(
+            'SELECT evidence_bytes FROM company_join_events WHERE ordinal = 1',
+          )
+          .getSingle();
+      final evidence = event.read<String>('evidence_bytes');
+      final changed = evidence.replaceFirst('credentialBox', 'credentialB0x');
+      expect(changed, isNot(evidence));
+      expect(changed.length, evidence.length);
+      await f.aDb.customStatement(
+        'UPDATE company_join_events SET evidence_bytes = ? WHERE ordinal = 1',
+        [changed],
       );
       final mutated = await sqlSnapshot(f.aDb);
       await expectLater(
@@ -356,6 +364,13 @@ void main() {
         ),
       );
       expect(await sqlSnapshot(f.aDb), mutated);
+      expectJoinProtectedUnchanged(f.aStore, protected);
+      await f.aDb.customStatement(
+        'UPDATE company_join_events SET evidence_bytes = ? WHERE ordinal = 1',
+        [evidence],
+      );
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+      expect(await sqlSnapshot(f.aDb), original);
       expectJoinProtectedUnchanged(f.aStore, protected);
     },
   );
