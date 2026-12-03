@@ -234,6 +234,13 @@ initialProvisionPeers(
 }) async {
   final sender = authority.currentCompanySession!;
   final receiver = recipient.currentCompanySession!;
+  final aa = CompanyPeerAuthentication(
+    enrollment: authority,
+    onProofCheckpoint: onSourceCheckpoint,
+  );
+  final ba = CompanyPeerAuthentication(enrollment: recipient);
+  final selected = (await aa.retainedPeers(session: sender))
+      .singleWhere((p) => p.deviceId == receiver.identity.deviceId);
   late NearbyController ac, bc;
   final (bChannel, aChannel) = await joinChannels(
     onReceiverTransport: onReceiverTransport,
@@ -243,27 +250,25 @@ initialProvisionPeers(
       ac = a;
     },
   );
-  final aa = CompanyPeerAuthentication(
-    enrollment: authority,
-    onProofCheckpoint: onSourceCheckpoint,
-  );
-  final ba = CompanyPeerAuthentication(enrollment: recipient);
-  final selected = (await aa.retainedPeers(session: sender))
-      .singleWhere((p) => p.deviceId == receiver.identity.deviceId);
-  final first = await aa.beginPeerChallenge(
-    aChannel,
-    selected,
-    session: sender,
-  );
-  final second = await ba.receivePeerChallenge(
-    bChannel,
-    first,
-    session: receiver,
-  );
-  final third = await aa.receivePeerResponse(aChannel, second);
-  final done = await ba.receivePeerCompletion(bChannel, third);
-  final a = await aa.receivePeerAcknowledgment(aChannel, done.acknowledgment);
-  return (a: a, b: done.membership, ac: ac, bc: bc);
+  try {
+    final first = await aa.beginPeerChallenge(
+      aChannel,
+      selected,
+      session: sender,
+    );
+    final second = await ba.receivePeerChallenge(
+      bChannel,
+      first,
+      session: receiver,
+    );
+    final third = await aa.receivePeerResponse(aChannel, second);
+    final done = await ba.receivePeerCompletion(bChannel, third);
+    final a = await aa.receivePeerAcknowledgment(aChannel, done.acknowledgment);
+    return (a: a, b: done.membership, ac: ac, bc: bc);
+  } catch (_) {
+    await Future.wait([ac.dispose(), bc.dispose()]);
+    rethrow;
+  }
 }
 
 Future<void> provisionInitialUser(
