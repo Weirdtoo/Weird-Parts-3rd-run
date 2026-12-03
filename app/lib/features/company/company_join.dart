@@ -238,14 +238,17 @@ Future<String> _joinStateWitness(
 }
 
 Future<void> _validateIssuerLedger(
+  InstallationSecurity installation,
   AppDatabase db,
   _CompanyCustody custody,
   CompanyTrustAnchor trust,
 ) async {
   final pins = Map<String, Object?>.from(custody.values['enrollment'] as Map);
   final ledger = await _readIssuerLedgerRows(db);
-  if (pins['pending'] == null &&
-      pins['ledger'] != _issuerLedgerDigest(ledger)) {
+  final ledgerDigest = pins['pending'] == null
+      ? _issuerLedgerDigest(ledger)
+      : null;
+  if (ledgerDigest != null && pins['ledger'] != ledgerDigest) {
     throw const CompanyBootstrapRefusal(
       'Issuer ledger differs from protected commitment',
     );
@@ -277,6 +280,29 @@ Future<void> _validateIssuerLedger(
     }
   }
   final authority = await _membershipAuthority(db, trust);
+  final epoch = _joinProofVerifier.deterministicEpoch;
+  // Only historical replay is reusable. The current ledger and authority
+  // were both checked above, and callers still check live access.
+  final replayDigest =
+      epoch == null || ledgerDigest == null || custody.status != 'active'
+      ? null
+      : _joinDigest({
+          'ledger': ledgerDigest,
+          'company': custody.company,
+          'device': custody.device,
+          'grant': custody.grant,
+          'sequence': pins['sequence'],
+          'head': pins['head'],
+          'trust': trust.encode(),
+          'authority': authority,
+          'epoch': epoch,
+        });
+  final replay = installation._verifiedIssuerReplay;
+  if (replayDigest != null &&
+      identical(replay?.database, db) &&
+      replay?.digest == replayDigest) {
+    return;
+  }
   String? previous;
   for (var i = 0; i < rows.length; i++) {
     final row = rows[i];
@@ -370,6 +396,11 @@ Future<void> _validateIssuerLedger(
   if (previous != pins['head']) {
     throw const CompanyBootstrapRefusal('Issuer head differs');
   }
+  // An awaited replay can observe a custom provider even when the pure
+  // provider is current at both ends. Such a replay cannot seed this memo.
+  if (replayDigest != null && _joinProofVerifier.deterministicEpoch == epoch) {
+    installation._verifiedIssuerReplay = (database: db, digest: replayDigest);
+  }
 }
 
 Future<bool> _reconcileCompanyJoin(
@@ -448,7 +479,7 @@ Future<bool> _reconcileCompanyJoin(
   if (trust == null) {
     throw const CompanyBootstrapRefusal('Issuer trust missing');
   }
-  await _validateIssuerLedger(db, custody!, trust);
+  await _validateIssuerLedger(installation, db, custody!, trust);
   return true;
 }
 

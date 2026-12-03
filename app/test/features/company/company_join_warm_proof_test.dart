@@ -8,6 +8,8 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wired_parts/data/app_database.dart';
+import 'package:wired_parts/features/company/company_bootstrap.dart'
+    show CompanyBootstrapRefusal;
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/job_line_commands/job_line_commands.dart';
 
@@ -327,6 +329,67 @@ void main() {
     expect(await sqlSnapshot(copied), before);
     expectJoinProtectedUnchanged(f.bStore, protected);
   });
+
+  test(
+    'settled issuer reuse refuses a changed ledger at the same row count',
+    () async {
+      final f = await JoinFixture.create();
+      await activateFixtureB(f);
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+      final protected = Map.of(f.aStore.states);
+      expect(
+        await f.aDb.customUpdate(
+          "UPDATE company_join_events SET evidence_bytes = '{}' WHERE ordinal = 1",
+        ),
+        1,
+      );
+      final mutated = await sqlSnapshot(f.aDb);
+      await expectLater(
+        f.a.readCompanyTrust(f.aDb),
+        throwsA(
+          isA<CompanyBootstrapRefusal>().having(
+            (error) => error.message,
+            'message',
+            'Issuer ledger differs from protected commitment',
+          ),
+        ),
+      );
+      expect(await sqlSnapshot(f.aDb), mutated);
+      expectJoinProtectedUnchanged(f.aStore, protected);
+    },
+  );
+
+  test(
+    'settled issuer reuse still validates authority and custom providers',
+    () async {
+      final f = await JoinFixture.create();
+      await activateFixtureB(f);
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+
+      final provider = CertificateRefusingCryptography();
+      Cryptography.instance = provider;
+      await expectLater(f.a.readCompanyTrust(f.aDb), throwsA(anything));
+      expect(provider.certificateCalls, 1);
+      Cryptography.instance = DartCryptography.defaultInstance;
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+      expect(await f.a.readCompanyTrust(f.aDb), isNotNull);
+
+      final fact = await f.aDb.select(f.aDb.companyAuthorityFacts).getSingle();
+      final signed = jsonDecode(fact.signedBytes) as Map<String, dynamic>;
+      signed['signature'] = base64Encode(List.filled(64, 0));
+      final protected = Map.of(f.aStore.states);
+      await f.aDb.customStatement(
+        'UPDATE company_authority_facts SET signed_bytes = ? WHERE commitment = ?',
+        [canonicalJoinTest(signed), fact.commitment],
+      );
+      final mutated = await sqlSnapshot(f.aDb);
+      await expectLater(f.a.readCompanyTrust(f.aDb), throwsA(anything));
+      expect(await sqlSnapshot(f.aDb), mutated);
+      expectJoinProtectedUnchanged(f.aStore, protected);
+    },
+  );
 
   test('warm member proofs still require current and ancestor authority signatures', () async {
     final f = await JoinFixture.create();

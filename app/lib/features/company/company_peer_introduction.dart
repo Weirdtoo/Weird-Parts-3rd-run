@@ -399,7 +399,7 @@ final class _CompanyPeerRoster {
         'Peer roster issuer ledger unavailable',
       );
     }
-    await _validateIssuerLedger(db, custody, trust);
+    await _validateIssuerLedger(installation, db, custody, trust);
     final recipient = jsonDecode(remote.certificateBytes!)['body'] as Map;
     final recipientRequest = recipient['request'] as String;
     await _requireActivated(

@@ -1044,6 +1044,7 @@ class InstallationSecurity {
   ProtectedInstallationState? _persisted;
   _InstallationRecord? _record;
   String? _membershipCommitment;
+  ({AppDatabase database, String digest})? _verifiedIssuerReplay;
   NearbyJoinChannel? _activeCompanyChannel;
 
   // Enrollment is a separate protocol. A ready local key conveys no authority.
