@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wired_parts/features/company/company_join_page.dart';
 import 'package:wired_parts/features/company/company_gate.dart';
@@ -15,6 +16,14 @@ import 'company_join_test.dart'
         sqlSnapshot,
         activateFixtureB,
         expectJoinProtectedUnchanged;
+
+Future<void> sendJoinLifecycle(WidgetTester tester, AppLifecycleState state) {
+  return tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    SystemChannels.lifecycle.name,
+    const StringCodec().encodeMessage(state.toString()),
+    null,
+  );
+}
 
 Future<void> joinWidgetSignal(
   WidgetTester tester,
@@ -184,7 +193,7 @@ void main() {
         expect(find.text(verified), findsOneWidget);
         String? newerError;
         const available =
-            'Ready to exchange Jobs with this verified peer while this page is open and unlocked. Either device can choose Sync Now.';
+            'Ready to exchange Jobs with this verified peer while this page is open. Either device can choose Sync Now.';
         if (outcome == _PeerAckOutcome.jobsAvailable ||
             outcome == _PeerAckOutcome.lateRefusalAfterJobs) {
           await tester.runAsync(
@@ -228,9 +237,8 @@ void main() {
           expect(f.aStore.onRead, isNull);
           expect(newerError, contains('Protected user account unavailable'));
         } else if (outcome == _PeerAckOutcome.closed) {
-          tester.binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.inactive,
-          );
+          await sendJoinLifecycle(tester, AppLifecycleState.detached);
+          await sendJoinLifecycle(tester, AppLifecycleState.resumed);
           await tester.pump();
         } else if (outcome == _PeerAckOutcome.replacedPair) {
           final oldPair = a.pairedJoinSession;
@@ -485,7 +493,7 @@ void main() {
         tester,
         () => find
             .text(
-              'Ready to exchange Jobs with this verified peer while this page is open and unlocked. Either device can choose Sync Now.',
+              'Ready to exchange Jobs with this verified peer while this page is open. Either device can choose Sync Now.',
             )
             .evaluate()
             .isNotEmpty,
@@ -776,8 +784,14 @@ void main() {
         () =>
             find.byKey(const Key('company-join-approve')).evaluate().isNotEmpty,
       );
+      final originalPair = a.pairedJoinSession;
+      await sendJoinLifecycle(tester, AppLifecycleState.hidden);
+      await tester.pump();
+      expect(a.pairedJoinSession, same(originalPair));
       expect(find.byKey(const Key('company-join-company')), findsNothing);
       expect(await tester.runAsync(() => sqlSnapshot(f.bDb)), bBefore);
+      await sendJoinLifecycle(tester, AppLifecycleState.resumed);
+      await tester.pump();
       await tester.runAsync(
         () => tester.tap(find.byKey(const Key('company-join-approve'))),
       );
@@ -819,10 +833,9 @@ void main() {
         f.owner.identity.userId,
       );
       await tester.runAsync(() async {
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
+        await sendJoinLifecycle(tester, AppLifecycleState.detached);
       });
+      await sendJoinLifecycle(tester, AppLifecycleState.resumed);
       await tester.pump();
       expect(find.text('Company connection closed'), findsNWidgets(2));
       expect(find.byKey(const Key('company-join-company')), findsNothing);
@@ -830,9 +843,7 @@ void main() {
       await tester.runAsync(() async {
         await a.dispose();
         await b.dispose();
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
+        await sendJoinLifecycle(tester, AppLifecycleState.resumed);
       });
       await tester.pumpWidget(const SizedBox());
       await tester.pump();

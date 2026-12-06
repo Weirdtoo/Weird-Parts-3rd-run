@@ -363,7 +363,7 @@ Future<void> advanceJoinFloor(
   );
 }
 
-Future<void> activateFixtureB(JoinFixture f) async {
+Future<void> activateFixtureB(JoinFixture f, {bool acknowledge = false}) async {
   final (bc, ac) = await joinChannels();
   final aj = CompanyJoin(enrollment: f.aEnrollment);
   final bj = CompanyJoin(enrollment: f.bEnrollment);
@@ -374,6 +374,13 @@ Future<void> activateFixtureB(JoinFixture f) async {
       await aj.approveJoin(ac, request, ownerSession: f.owner),
     ),
   );
+  if (acknowledge) {
+    await aj.acknowledgeJoin(
+      ac,
+      await bj.activationAcknowledgment(bc),
+      ownerSession: f.owner,
+    );
+  }
   bc.close();
   ac.close();
 }

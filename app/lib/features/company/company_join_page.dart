@@ -641,7 +641,7 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
       },
     );
     setState(
-      () => _status = 'Ready to exchange Jobs with this verified peer while this page is open and unlocked. Either device can choose Sync Now.',
+      () => _status = 'Ready to exchange Jobs with this verified peer while this page is open. Either device can choose Sync Now.',
     );
   }
 
@@ -761,19 +761,11 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.detached) {
       _jobAvailabilityTimer?.cancel();
       _jobSync?.close();
       _channel?.close();
-      _controller.stop(
-        reason: switch (state) {
-          AppLifecycleState.inactive => NearbyTransportStopReason.inactive,
-          AppLifecycleState.hidden => NearbyTransportStopReason.hidden,
-          AppLifecycleState.paused => NearbyTransportStopReason.paused,
-          AppLifecycleState.detached => NearbyTransportStopReason.detached,
-          AppLifecycleState.resumed => NearbyTransportStopReason.requested,
-        },
-      );
+      unawaited(_controller.stop(reason: NearbyTransportStopReason.detached));
       if (mounted) {
         setState(() {
           _closed = true;

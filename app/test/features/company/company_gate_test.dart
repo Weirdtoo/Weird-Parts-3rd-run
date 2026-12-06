@@ -21,7 +21,7 @@ import 'package:wired_parts/features/nearby/nearby_controller.dart';
 import 'package:wired_parts/features/nearby/nearby_protocol.dart';
 
 import 'company_join_test.dart' show JoinTestDiscovery;
-import 'company_join_widget_test.dart' show joinWidgetSignal;
+import 'company_join_widget_test.dart' show joinWidgetSignal, sendJoinLifecycle;
 
 final class _Store implements InstallationSecureStore, RecoveryFilePublisher {
   final states = <String, ProtectedInstallationState>{};
@@ -139,9 +139,18 @@ void main() {
           ),
         );
         await tester.runAsync(() async {
-          tester.binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.inactive,
-          );
+          await sendJoinLifecycle(tester, AppLifecycleState.hidden);
+        });
+        await tester.pump();
+        expect(find.byType(CompanyJoinPage), findsOneWidget);
+        expect(
+          observations.any(
+            (event) => event.stage == NearbyTransportStage.stopping,
+          ),
+          isFalse,
+        );
+        await tester.runAsync(() async {
+          await sendJoinLifecycle(tester, AppLifecycleState.detached);
         });
         await joinWidgetSignal(
           tester,
@@ -149,20 +158,20 @@ void main() {
             (event) => event.stage == NearbyTransportStage.stopped,
           ),
         );
+        await sendJoinLifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump();
         expect(find.text('Company connection closed'), findsOneWidget);
         final stopped = observations.lastWhere(
           (event) => event.stage == NearbyTransportStage.stopped,
         );
-        expect(stopped.stopReason, NearbyTransportStopReason.inactive);
+        expect(stopped.stopReason, NearbyTransportStopReason.detached);
         expect(stopped.generation, 1);
         expect(stopped.listenerPort, observations.first.listenerPort);
       } finally {
         await tester.runAsync(() async {
           await created?.dispose();
           await discovery.controller.close();
-          tester.binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          );
+          await sendJoinLifecycle(tester, AppLifecycleState.resumed);
         });
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.runAsync(() async {
@@ -755,7 +764,7 @@ void main() {
   }
 
   testWidgets(
-    'Create Company uses its own locked shell and never exposes legacy tabs after sign-out',
+    'signed-in company survives app visibility changes and still requires a PIN after sign-out',
     (tester) async {
       final directory = Directory.systemTemp.createTempSync('company-gate-');
       final dbFile = File(p.join(directory.path, kSqliteFileName));
@@ -847,6 +856,12 @@ void main() {
             .join(' | '),
       );
       expect(find.text('Jobsite Crew'), findsOneWidget);
+      expect(find.textContaining('Company ID:'), findsOneWidget);
+      await sendJoinLifecycle(tester, AppLifecycleState.hidden);
+      await tester.pump();
+      await sendJoinLifecycle(tester, AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('Company locked'), findsNothing);
       expect(find.textContaining('Company ID:'), findsOneWidget);
       expect(find.text('Parts'), findsNothing);
       expect(find.text('Jobs'), findsNothing);

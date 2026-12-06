@@ -13,7 +13,7 @@ import 'package:wired_parts/features/nearby/nearby_controller.dart';
 import 'company_join_test.dart'
     show JoinFixture, activateFixtureB, joinChannels, sqlSnapshot;
 import 'company_join_widget_test.dart'
-    show JoinLoopbackHttpOverrides, joinWidgetSignal;
+    show JoinLoopbackHttpOverrides, joinWidgetSignal, sendJoinLifecycle;
 
 void main() {
   testWidgets(
@@ -60,10 +60,9 @@ void main() {
       final pair = a.pairedJoinSession!;
       final before = await tester.runAsync(() => sqlSnapshot(f.aDb));
       await tester.runAsync(() async {
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
+        await sendJoinLifecycle(tester, AppLifecycleState.detached);
       });
+      await sendJoinLifecycle(tester, AppLifecycleState.resumed);
       await tester.pump();
       expect(find.text('Company connection closed'), findsOneWidget);
       await tester.runAsync(() async {
@@ -89,9 +88,7 @@ void main() {
       await tester.runAsync(() async {
         await a.dispose();
         await b.dispose();
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
+        await sendJoinLifecycle(tester, AppLifecycleState.resumed);
       });
       await tester.pumpWidget(const SizedBox());
     }, JoinLoopbackHttpOverrides()),
@@ -105,7 +102,7 @@ void main() {
       await tester.runAsync(
         () => HttpOverrides.runWithHttpOverrides(() async {
           f = await JoinFixture.create(allowOwnerAdditions: true);
-          await activateFixtureB(f);
+          await activateFixtureB(f, acknowledge: true);
           member = await f.bEnrollment.signIn('1234');
           await CompanyJobCommands(enrollment: f.bEnrollment).createJob(
             CreateJob(
@@ -134,6 +131,8 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       var freezeEntered = Completer<void>();
       var releaseFreeze = Completer<void>();
+      final backgroundResult = Completer<CreatedJobSyncResult>();
+      var observingBackgroundRun = false;
       addTearDown(() {
         f.bStore.beforeRead = null;
         if (!releaseFreeze.isCompleted) releaseFreeze.complete();
@@ -147,6 +146,13 @@ void main() {
                 approver: f.owner,
                 reconnect: true,
                 createController: (_) => a,
+                onJobSyncDiagnostic: (event) {
+                  if (observingBackgroundRun &&
+                      event.kind == CreatedJobSyncDiagnosticKind.terminal &&
+                      !backgroundResult.isCompleted) {
+                    backgroundResult.complete(event.result!);
+                  }
+                },
               ),
             ),
             Expanded(
@@ -305,18 +311,42 @@ void main() {
         }
         return reply;
       };
+      await tester.ensureVisible(sync.at(0));
+      observingBackgroundRun = true;
       await tester.runAsync(() => tester.tap(sync.at(0)));
-      await joinWidgetSignal(tester, () => freezeEntered.isCompleted);
+      await joinWidgetSignal(
+        tester,
+        () => freezeEntered.isCompleted || backgroundResult.isCompleted,
+      );
+      expect(
+        freezeEntered.isCompleted,
+        isTrue,
+        reason: backgroundResult.isCompleted
+            ? (await backgroundResult.future).message
+            : null,
+      );
       final receiverEnabledDuringFreeze =
           tester.widget<FilledButton>(sync.at(1)).onPressed != null;
+      await sendJoinLifecycle(tester, AppLifecycleState.hidden);
+      expect(a.pairedJoinSession, same(aPair));
+      expect(b.pairedJoinSession, same(bPair));
       f.bStore.beforeRead = null;
       releaseFreeze.complete();
       await joinWidgetSignal(tester, () => incomingStarted.isCompleted);
       final receiverEnabledDuringRun =
           tester.widget<FilledButton>(sync.at(1)).onPressed != null;
       releaseStartReply.complete();
+      await joinWidgetSignal(
+        tester,
+        () => backgroundResult.isCompleted,
+        attempts: 8000,
+      );
+      final result = await backgroundResult.future;
+      expect(result.complete, isTrue, reason: result.message);
+      expect(result.sent, 1);
+      expect(result.received, 1);
+      await sendJoinLifecycle(tester, AppLifecycleState.resumed);
       await tester.pump();
-      expect(find.byKey(const Key('company-join-busy')), findsOneWidget);
       await joinWidgetSignal(
         tester,
         () =>
