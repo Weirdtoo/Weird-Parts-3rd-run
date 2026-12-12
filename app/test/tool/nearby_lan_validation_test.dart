@@ -14,11 +14,13 @@ import 'package:wired_parts/data/app_database.dart';
 import 'package:wired_parts/data/sqlite_file.dart';
 import 'package:wired_parts/app.dart';
 import 'package:wired_parts/features/backup/backup_store.dart';
+import 'package:wired_parts/features/catalog/catalog_tree_view.dart';
 import 'package:wired_parts/features/catalog/part_photo_store.dart';
 import 'package:wired_parts/features/reset/local_data_reset.dart';
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/company/company_gate.dart';
 import 'package:wired_parts/features/company/company_store_markers.dart';
+import 'package:wired_parts/features/jobs/jobs_page.dart';
 import 'package:wired_parts/features/shell/home_shell.dart';
 import 'package:wired_parts/features/nearby/nearby_controller.dart';
 
@@ -300,8 +302,9 @@ void main() {
         final home = find.byType(HomeShell);
         await tester.pumpWidget(mountedApp);
         final deadline = Stopwatch()..start();
-        while (home.evaluate().isEmpty &&
-            spinner.evaluate().isNotEmpty &&
+        bool loadingGate() =>
+            home.evaluate().isEmpty && spinner.evaluate().isNotEmpty;
+        while (loadingGate() &&
             deadline.elapsed < const Duration(seconds: 30)) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
@@ -329,6 +332,29 @@ void main() {
         expect(gate, findsOneWidget, reason: reason);
         expect(home, findsOneWidget, reason: reason);
         expect(find.text('Continue local shop'), findsNothing);
+
+        // HomeShell initializes the Catalog tab offstage. Wait for its
+        // multi-query load before either startup database is closed.
+        final catalog = find.byType(CatalogTreeView, skipOffstage: false);
+        final jobsLoading = find.descendant(
+          of: find.byType(JobsPage),
+          matching: find.byType(CircularProgressIndicator),
+        );
+        while ((catalog.evaluate().isEmpty ||
+                jobsLoading.evaluate().isNotEmpty) &&
+            deadline.elapsed < const Duration(seconds: 30)) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: '$stage: HomeShell load',
+        );
+        expect(catalog, findsOneWidget, reason: '$stage: catalog load');
+        expect(jobsLoading, findsNothing, reason: '$stage: jobs load');
         expect(
           await tester.runAsync(() => hasCompanyStoreMarkers(mountedApp.db)),
           isFalse,
@@ -351,9 +377,7 @@ void main() {
             'revision': args['nextRevision'],
             'bytes': args['bytes'],
           };
-          return SynchronousFuture<Object?>({
-            'revision': args['nextRevision'],
-          });
+          return SynchronousFuture<Object?>({'revision': args['nextRevision']});
         }
         throw UnsupportedError(call.method);
       });
