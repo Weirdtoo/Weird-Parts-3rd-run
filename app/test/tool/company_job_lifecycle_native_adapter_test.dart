@@ -7,12 +7,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart' as raw;
 import 'package:uuid/uuid.dart';
-import 'package:wired_parts/data/app_database.dart';
 import 'package:wired_parts/features/company/company_jobs_panel.dart';
 import 'package:wired_parts/features/company/company_job_details_section.dart';
 import 'package:wired_parts/features/job_line_commands/job_line_commands.dart';
@@ -34,6 +32,7 @@ import '../features/company/company_created_job_sync_test.dart'
 import '../features/company/company_join_widget_test.dart'
     show JoinLoopbackHttpOverrides;
 import 'job_name_native_ui_test.dart' as native show mount, ready, tap;
+import 'native_schema_fixture.dart' show nativeSchema11Tables;
 
 String digest(String value) => sha256.convert(utf8.encode(value)).toString();
 Object? canonicalValue(Object? value) {
@@ -46,17 +45,6 @@ Object? canonicalValue(Object? value) {
 }
 
 String canonical(Object? value) => jsonEncode(canonicalValue(value));
-
-const _schema12OnlyTables = {'warehouse_locations', 'warehouse_counts'};
-
-List<String> _schema11TableNames(AppDatabase db) {
-  final names = db.allTables
-      .map((table) => table.actualTableName)
-      .where((name) => !_schema12OnlyTables.contains(name))
-      .toList();
-  expect(names, hasLength(34));
-  return names;
-}
 
 Map<String, Object?> terminal(
   int sent,
@@ -264,11 +252,8 @@ void main() {
   });
 
   test('pending lifecycle readback is exact by role and cannot masquerade as acknowledged conflict', () {
-    final tables = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(tables.close);
-    final names = _schema11TableNames(tables);
     for (final role in ['owner', 'member']) {
-      final value = pendingEvidence(names, role);
+      final value = pendingEvidence(nativeSchema11Tables, role);
       void validate(Map<String, dynamic> e) =>
           adapter.validateJobLifecycleNativePendingEvidence(
             e.cast<String, Object?>(),
@@ -677,9 +662,7 @@ void main() {
       ),
       returnsNormally,
     );
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-    final saved = evidence(_schema11TableNames(db))
+    final saved = evidence(nativeSchema11Tables)
       ..['sqlSha256'] = 'a' * 64;
     final checkpoint = <String, dynamic>{
       'lifecycleStage': 'conflict',
@@ -807,12 +790,7 @@ void main() {
     );
   });
 
-  late List<String> tables;
-  setUpAll(() async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    tables = _schema11TableNames(db);
-    await db.close();
-  });
+  const tables = nativeSchema11Tables;
 
   test('lifecycle defines bind the frozen product and a separate custody namespace', () {
     void validate({String? run, String? product, bool details = false}) =>

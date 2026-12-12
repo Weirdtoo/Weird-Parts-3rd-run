@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' as raw;
 import 'package:uuid/uuid.dart';
 import 'package:wired_parts/app.dart';
+import 'package:wired_parts/data/app_database.dart' show kAppSchemaVersion;
 import 'package:wired_parts/features/company/company_jobs_panel.dart';
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/job_line_commands/job_line_commands.dart';
@@ -19,6 +20,7 @@ import '../../tool/native_nearby_test_crypto.dart';
 import '../../tool/native_nearby_test_commands.dart';
 import 'job_name_native_ui_test.dart' as native show ready, tap;
 import 'native_nearby_test_commands_test.dart' as command_test show Fixture;
+import 'native_schema_fixture.dart' show nativeSchema14Tables;
 import '../features/company/company_job_name_test.dart'
     show NameFixture, canonicalNameTest;
 import '../features/company/company_join_test.dart'
@@ -689,14 +691,12 @@ void main() {
             );
         expect(
           currentDb.select('PRAGMA user_version').single.values.single,
-          12,
+          kAppSchemaVersion,
         );
-        expect(
-          currentDb.select(
-            "SELECT name FROM sqlite_master WHERE type = 'table'",
-          ),
-          hasLength(36),
-        );
+        final tableNames = currentDb
+            .select("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map((row) => row['name'] as String);
+        expect(tableNames, unorderedEquals(nativeSchema14Tables));
         final currentSql = await adapter.detailsNativeSqlHash(f.bDb);
         await expectLater(checkCold(), throwsA(isA<NativeTestFailure>()));
         expect(await adapter.detailsNativeSqlHash(f.bDb), currentSql);

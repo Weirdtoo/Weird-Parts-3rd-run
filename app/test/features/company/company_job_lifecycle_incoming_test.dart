@@ -11,7 +11,8 @@ import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/job_line_commands/job_line_commands.dart';
 
 import 'company_join_test.dart' show JoinFixture, activateFixtureB, sqlSnapshot;
-import 'company_created_job_sync_test.dart' show openSyncPair, syncAttackWire;
+import 'company_created_job_sync_test.dart'
+    show admitAttackRun, openSyncPair, syncAttackWire;
 import 'company_job_lifecycle_sync_test.dart' show deletion;
 import 'company_job_name_test.dart' show canonicalNameTest;
 
@@ -77,6 +78,7 @@ void main() {
           data,
         ),
       );
+      await admitAttackRun(pair, run);
       await send('start', {
         'inventory': inventory.meta,
         'store': f.a.receivingStoreGeneration!.value,
