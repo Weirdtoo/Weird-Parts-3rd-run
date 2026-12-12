@@ -336,9 +336,10 @@ void main() {
         // HomeShell initializes the Catalog tab offstage. Wait for its
         // multi-query load before either startup database is closed.
         final catalog = find.byType(CatalogTreeView, skipOffstage: false);
+        final jobs = find.byType(JobsPage, skipOffstage: false);
         final jobsLoading = find.descendant(
-          of: find.byType(JobsPage),
-          matching: find.byType(CircularProgressIndicator),
+          of: jobs,
+          matching: find.byType(CircularProgressIndicator, skipOffstage: false),
         );
         while ((catalog.evaluate().isEmpty ||
                 jobsLoading.evaluate().isNotEmpty) &&
@@ -354,6 +355,7 @@ void main() {
           reason: '$stage: HomeShell load',
         );
         expect(catalog, findsOneWidget, reason: '$stage: catalog load');
+        expect(find.byType(JobsPage), findsOneWidget, reason: reason);
         expect(jobsLoading, findsNothing, reason: '$stage: jobs load');
         expect(
           await tester.runAsync(() => hasCompanyStoreMarkers(mountedApp.db)),
