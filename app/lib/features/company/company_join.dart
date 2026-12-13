@@ -19,6 +19,10 @@ Future<void> _requireLiveEnroller(
   NearbyJoinChannel channel,
 ) async {
   channel._requireLive();
+  final db = enrollment.db;
+  if (!db.hasCallerTransaction) {
+    throw const CompanyBootstrapRefusal('Issuer transaction required');
+  }
   final custody = await enrollment._readCustody();
   if (custody == null ||
       custody.isMember ||
@@ -26,13 +30,33 @@ Future<void> _requireLiveEnroller(
       !identical(enrollment.currentSession, session)) {
     throw const CompanyBootstrapRefusal('Live authorized approver required');
   }
+  // The writer transaction keeps the reconciled SQL ledger stable while
+  // resolving membership. Protected records still need a fresh read.
   await enrollment._checkBinding(custody, requireActive: true);
   final installation = enrollment.installation;
-  final trust = (await installation.readCompanyTrust(enrollment.db))!;
-  final member = await resolveCompanyMembership(
-    db: enrollment.db,
+  final persisted = installation._persisted;
+  final trust = installation._record?.companyTrust;
+  if (persisted == null || trust == null) {
+    throw const CompanyBootstrapRefusal('Company trust unavailable');
+  }
+  final member = await _resolveCompanyMembership(
+    db: db,
     installation: installation,
+    trust: trust,
   );
+  final currentCustody = await enrollment._readCustody();
+  final current = await installation.store.readState(installation.namespace);
+  if (currentCustody == null ||
+      currentCustody.revision != custody.revision ||
+      !listEquals(currentCustody.encode(), custody.encode()) ||
+      current?.revision != persisted.revision ||
+      !listEquals(current?.bytes, persisted.bytes) ||
+      installation._persisted?.revision != persisted.revision ||
+      !listEquals(installation._persisted?.bytes, persisted.bytes) ||
+      installation.readiness != InstallationReadiness.ready ||
+      !identical(enrollment.currentSession, session)) {
+    throw const CompanyBootstrapRefusal('Live authorized approver changed');
+  }
   session.validateAuthority(trust, installation.knownSecurityFloors);
   if (member.device['id'] != custody.device ||
       member.device['grant'] != custody.grant ||
@@ -143,22 +167,113 @@ void _validateJoinIssuerPins(Object? raw) {
   }
 }
 
-Future<String> _issuerLedgerWitness(AppDatabase db) async {
-  final values = <String, Object?>{};
-  for (final table in [
-    'company_membership_certificates',
-    'company_join_requests',
-    'company_join_events',
-  ]) {
-    final rows = await db.customSelect('SELECT * FROM "$table"').get();
-    if (rows.length > (table == 'company_join_events' ? 1152 : 128)) {
+typedef _IssuerLedgerRows = ({
+  List<QueryRow> certificates,
+  List<QueryRow> requests,
+  List<QueryRow> events,
+});
+
+final _issuerLedgerDigestMemos = Expando<_IssuerLedgerDigestMemo>();
+
+final class _IssuerLedgerDigestMemo {
+  _IssuerLedgerDigestMemo(this.tables, this.digest);
+
+  final List<List<Map<String, Object?>>> tables;
+  final String digest;
+
+  static _IssuerLedgerDigestMemo? capture(
+    List<List<QueryRow>> tables,
+    String digest,
+  ) {
+    const maxCodeUnits = 8 * 1024 * 1024;
+    var codeUnits = 0;
+    final snapshot = <List<Map<String, Object?>>>[];
+    for (final table in tables) {
+      final rows = <Map<String, Object?>>[];
+      for (final row in table) {
+        for (final entry in row.data.entries) {
+          final value = entry.value;
+          codeUnits += entry.key.length;
+          if (value is String) {
+            codeUnits += value.length;
+          } else if (value != null && value is! int) {
+            return null;
+          }
+          if (codeUnits > maxCodeUnits) return null;
+        }
+        rows.add(Map<String, Object?>.unmodifiable(row.data));
+      }
+      snapshot.add(rows);
+    }
+    return _IssuerLedgerDigestMemo(snapshot, digest);
+  }
+
+  bool matches(List<List<QueryRow>> current) {
+    for (var table = 0; table < tables.length; table++) {
+      final cachedRows = tables[table];
+      final currentRows = current[table];
+      if (cachedRows.length != currentRows.length) return false;
+      for (var row = 0; row < cachedRows.length; row++) {
+        final cached = cachedRows[row];
+        final fresh = currentRows[row].data;
+        if (cached.length != fresh.length) return false;
+        for (final entry in cached.entries) {
+          final value = fresh[entry.key];
+          if (value.runtimeType != entry.value.runtimeType ||
+              value != entry.value ||
+              (value == null && !fresh.containsKey(entry.key))) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+}
+
+Future<_IssuerLedgerRows> _readIssuerLedgerRows(AppDatabase db) {
+  Future<List<QueryRow>> read(String table, int capacity) async {
+    final rows = await db
+        .customSelect('SELECT * FROM "$table" LIMIT ${capacity + 1}')
+        .get();
+    if (rows.length > capacity) {
       throw const CompanyBootstrapRefusal('Issuer ledger capacity reached');
     }
-    values[table] = rows.map((r) => _securityCanonical(r.data)).toList()
-      ..sort();
+    return rows;
   }
-  return _joinDigest(values);
+
+  Future<_IssuerLedgerRows> snapshot() async => (
+    certificates: await read('company_membership_certificates', 128),
+    requests: await read('company_join_requests', 128),
+    events: await read('company_join_events', 1152),
+  );
+
+  return db.hasCallerTransaction ? snapshot() : db.transaction(snapshot);
 }
+
+String _issuerLedgerDigest(AppDatabase db, _IssuerLedgerRows rows) {
+  final tables = [rows.certificates, rows.requests, rows.events];
+  final memo = _issuerLedgerDigestMemos[db];
+  // Every caller still reads a fresh SQL snapshot. Reuse only the hashing
+  // work, so protected commitment checks stay at their existing boundaries.
+  if (memo != null && memo.matches(tables)) return memo.digest;
+
+  List<String> canonical(List<QueryRow> table) =>
+      table.map((row) => _securityCanonical(row.data)).toList()..sort();
+  final digest = _joinDigest({
+    'company_membership_certificates': canonical(rows.certificates),
+    'company_join_requests': canonical(rows.requests),
+    'company_join_events': canonical(rows.events),
+  });
+  _issuerLedgerDigestMemos[db] = _IssuerLedgerDigestMemo.capture(
+    tables,
+    digest,
+  );
+  return digest;
+}
+
+Future<String> _issuerLedgerWitness(AppDatabase db) async =>
+    _issuerLedgerDigest(db, await _readIssuerLedgerRows(db));
 
 Future<String> _joinStateWitness(
   AppDatabase db,
@@ -192,28 +307,71 @@ Future<String> _joinStateWitness(
 }
 
 Future<void> _validateIssuerLedger(
+  InstallationSecurity installation,
   AppDatabase db,
   _CompanyCustody custody,
   CompanyTrustAnchor trust,
 ) async {
   final pins = Map<String, Object?>.from(custody.values['enrollment'] as Map);
-  if (pins['pending'] == null &&
-      pins['ledger'] != await _issuerLedgerWitness(db)) {
+  final ledger = await _readIssuerLedgerRows(db);
+  final ledgerDigest = pins['pending'] == null
+      ? _issuerLedgerDigest(db, ledger)
+      : null;
+  if (ledgerDigest != null && pins['ledger'] != ledgerDigest) {
     throw const CompanyBootstrapRefusal(
       'Issuer ledger differs from protected commitment',
     );
   }
   final rows =
-      await (db.select(db.companyMembershipCertificates)
-            ..where((t) => t.issuerDeviceId.equals(custody.device))
-            ..orderBy([(t) => OrderingTerm.asc(t.issuerSequence)]))
-          .get();
-  if (rows.length != pins['sequence'] || rows.length > 128) {
+      ledger.certificates
+          .map((row) => db.companyMembershipCertificates.map(row.data))
+          .where((row) => row.issuerDeviceId == custody.device)
+          .toList()
+        ..sort(
+          (left, right) => left.issuerSequence.compareTo(right.issuerSequence),
+        );
+  if (rows.length != pins['sequence']) {
     throw const CompanyBootstrapRefusal(
       'Issuer history differs from protected sequence',
     );
   }
+  final requests = {
+    for (final row in ledger.requests.map(
+      (row) => db.companyJoinRequests.map(row.data),
+    ))
+      row.requestId: row,
+  };
+  final issuanceEvents = <String, List<CompanyJoinEvent>>{};
+  for (final raw in ledger.events) {
+    final event = db.companyJoinEvents.map(raw.data);
+    if (event.kind == 'issuance') {
+      (issuanceEvents[event.requestId] ??= []).add(event);
+    }
+  }
   final authority = await _membershipAuthority(db, trust);
+  final epoch = _joinProofVerifier.deterministicEpoch;
+  // Only historical replay is reusable. The current ledger and authority
+  // were both checked above, and callers still check live access.
+  final replayDigest =
+      epoch == null || ledgerDigest == null || custody.status != 'active'
+      ? null
+      : _joinDigest({
+          'ledger': ledgerDigest,
+          'company': custody.company,
+          'device': custody.device,
+          'grant': custody.grant,
+          'sequence': pins['sequence'],
+          'head': pins['head'],
+          'trust': trust.encode(),
+          'authority': authority,
+          'epoch': epoch,
+        });
+  final replay = installation._verifiedIssuerReplay;
+  if (replayDigest != null &&
+      identical(replay?.database, db) &&
+      replay?.digest == replayDigest) {
+    return;
+  }
   String? previous;
   for (var i = 0; i < rows.length; i++) {
     final row = rows[i];
@@ -232,9 +390,10 @@ Future<void> _validateIssuerLedger(
         row.companyId != custody.company) {
       throw const CompanyBootstrapRefusal('Issuer certificate chain differs');
     }
-    final request = await (db.select(
-      db.companyJoinRequests,
-    )..where((t) => t.requestId.equals(body['request'] as String))).getSingle();
+    final request = requests[body['request']];
+    if (request == null) {
+      throw const CompanyBootstrapRefusal('Issuer request evidence missing');
+    }
     final signed = Map<String, Object?>.from(
       jsonDecode(request.requestBytes) as Map,
     );
@@ -252,18 +411,11 @@ Future<void> _validateIssuerLedger(
         requestBody['generation'] != request.recipientGeneration) {
       throw const CompanyBootstrapRefusal('Issuer request evidence differs');
     }
-    final events =
-        await (db.select(db.companyJoinEvents)
-              ..where(
-                (t) =>
-                    t.requestId.equals(request.requestId) &
-                    t.kind.equals('issuance'),
-              )
-              ..orderBy([(t) => OrderingTerm.asc(t.ordinal)]))
-            .get();
-    if (events.isEmpty || events.length > 8) {
+    final events = issuanceEvents[request.requestId];
+    if (events == null || events.isEmpty || events.length > 8) {
       throw const CompanyBootstrapRefusal('Issuer evidence missing');
     }
+    events.sort((left, right) => left.ordinal.compareTo(right.ordinal));
     for (var j = 0; j < events.length; j++) {
       final event = events[j];
       final evidence = _joinObject(jsonDecode(event.evidenceBytes), {
@@ -312,6 +464,11 @@ Future<void> _validateIssuerLedger(
   }
   if (previous != pins['head']) {
     throw const CompanyBootstrapRefusal('Issuer head differs');
+  }
+  // An awaited replay can observe a custom provider even when the pure
+  // provider is current at both ends. Such a replay cannot seed this memo.
+  if (replayDigest != null && _joinProofVerifier.deterministicEpoch == epoch) {
+    installation._verifiedIssuerReplay = (database: db, digest: replayDigest);
   }
 }
 
@@ -391,7 +548,7 @@ Future<bool> _reconcileCompanyJoin(
   if (trust == null) {
     throw const CompanyBootstrapRefusal('Issuer trust missing');
   }
-  await _validateIssuerLedger(db, custody!, trust);
+  await _validateIssuerLedger(installation, db, custody!, trust);
   return true;
 }
 

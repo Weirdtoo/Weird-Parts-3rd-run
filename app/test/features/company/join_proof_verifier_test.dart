@@ -71,6 +71,26 @@ void main() {
     signatureText: signature,
   );
 
+  test(
+    'a custom verification is observed even if the default provider returns',
+    () async {
+      final verifier = JoinProofVerifier();
+      const body = '{"v":1}';
+      final signature = await sign(body);
+      final epoch = verifier.deterministicEpoch!;
+      final provider = ProbeCryptography()..gate = Completer<void>();
+      Cryptography.instance = provider;
+      final pending = verify(verifier, body, signature);
+      expect(provider.calls, 1);
+      expect(verifier.deterministicEpoch, isNull);
+      Cryptography.instance = pure;
+      provider.gate!.complete();
+      expect(await pending, isTrue);
+      expect(verifier.deterministicEpoch, epoch + 1);
+      expect(verifier.statistics.entries, 0);
+    },
+  );
+
   test('only a completed exact positive avoids another verification', () async {
     final verifier = JoinProofVerifier();
     const body = '{"v":1}';

@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show AppBar, CircularProgressIndicator;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,11 +14,13 @@ import 'package:wired_parts/data/app_database.dart';
 import 'package:wired_parts/data/sqlite_file.dart';
 import 'package:wired_parts/app.dart';
 import 'package:wired_parts/features/backup/backup_store.dart';
+import 'package:wired_parts/features/catalog/catalog_tree_view.dart';
 import 'package:wired_parts/features/catalog/part_photo_store.dart';
 import 'package:wired_parts/features/reset/local_data_reset.dart';
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/company/company_gate.dart';
 import 'package:wired_parts/features/company/company_store_markers.dart';
+import 'package:wired_parts/features/jobs/jobs_page.dart';
 import 'package:wired_parts/features/shell/home_shell.dart';
 import 'package:wired_parts/features/nearby/nearby_controller.dart';
 
@@ -286,11 +289,88 @@ void main() {
       final states = <String, Map<String, Object?>>{};
       final accessed = <String>[];
       WiredPartsApp? app;
-      messenger.setMockMethodCallHandler(channel, (call) async {
+
+      Future<void> expectSeededLocalRoute(
+        WiredPartsApp mountedApp,
+        String stage,
+      ) async {
+        final gate = find.byType(CompanyBootstrapGate);
+        final spinner = find.descendant(
+          of: gate,
+          matching: find.byType(CircularProgressIndicator),
+        );
+        final home = find.byType(HomeShell);
+        await tester.pumpWidget(mountedApp);
+        final deadline = Stopwatch()..start();
+        bool loadingGate() =>
+            home.evaluate().isEmpty && spinner.evaluate().isNotEmpty;
+        while (loadingGate() &&
+            deadline.elapsed < const Duration(seconds: 30)) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        final title = tester
+            .widgetList<AppBar>(
+              find.descendant(of: gate, matching: find.byType(AppBar)),
+            )
+            .map((bar) => bar.title)
+            .whereType<Text>()
+            .map((text) => text.data)
+            .join(', ');
+        final phase = gate.evaluate().isEmpty
+            ? 'company gate absent'
+            : spinner.evaluate().isNotEmpty
+            ? 'company gate still loading'
+            : 'company gate settled';
+        final reason =
+            '$stage: $phase, route title "$title", '
+            'installation ${mountedApp.installation!.readiness.name}, '
+            '${accessed.length} protected-store calls';
+        expect(tester.takeException(), isNull, reason: reason);
+        expect(gate, findsOneWidget, reason: reason);
+        expect(home, findsOneWidget, reason: reason);
+        expect(find.text('Continue local shop'), findsNothing);
+
+        // HomeShell initializes the Catalog tab offstage. Wait for its
+        // multi-query load before either startup database is closed.
+        final catalog = find.byType(CatalogTreeView, skipOffstage: false);
+        final jobs = find.byType(JobsPage, skipOffstage: false);
+        final jobsLoading = find.descendant(
+          of: jobs,
+          matching: find.byType(CircularProgressIndicator, skipOffstage: false),
+        );
+        while ((catalog.evaluate().isEmpty ||
+                jobsLoading.evaluate().isNotEmpty) &&
+            deadline.elapsed < const Duration(seconds: 30)) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: '$stage: HomeShell load',
+        );
+        expect(catalog, findsOneWidget, reason: '$stage: catalog load');
+        expect(find.byType(JobsPage), findsOneWidget, reason: reason);
+        expect(jobsLoading, findsNothing, reason: '$stage: jobs load');
+        expect(
+          await tester.runAsync(() => hasCompanyStoreMarkers(mountedApp.db)),
+          isFalse,
+          reason: reason,
+        );
+      }
+
+      messenger.setMockMethodCallHandler(channel, (call) {
         final args = call.arguments as Map;
         final namespace = args['namespace'] as String;
         accessed.add(namespace);
-        if (call.method == 'readState') return states[namespace];
+        if (call.method == 'readState') {
+          return SynchronousFuture<Object?>(states[namespace]);
+        }
         if (call.method == 'compareAndSwapState') {
           if (states[namespace]?['revision'] != args['expectedRevision']) {
             throw PlatformException(code: 'installation_conflict');
@@ -299,7 +379,7 @@ void main() {
             'revision': args['nextRevision'],
             'bytes': args['bytes'],
           };
-          return {'revision': args['nextRevision']};
+          return SynchronousFuture<Object?>({'revision': args['nextRevision']});
         }
         throw UnsupportedError(call.method);
       });
@@ -336,27 +416,12 @@ void main() {
         expect(first.enableCompanyBootstrap, isTrue);
         expect(first.createCompanyJoinController, same(factory));
         expect(first.deviceId, workspace!.deviceId);
-        await tester.pumpWidget(first);
-        await tester.runAsync(() async {
-          final timeout = Stopwatch()..start();
-          while (find.byType(HomeShell).evaluate().isEmpty &&
-              timeout.elapsed < const Duration(seconds: 5)) {
-            await Future<void>.delayed(const Duration(milliseconds: 10));
-            await tester.pump();
-          }
-        });
-        expect(find.byType(CompanyBootstrapGate), findsOneWidget);
+        await expectSeededLocalRoute(first, 'initial mount');
         expect(
           tester
               .widget<CompanyBootstrapGate>(find.byType(CompanyBootstrapGate))
               .createJoinController,
           same(factory),
-        );
-        expect(find.byType(HomeShell), findsOneWidget);
-        expect(find.text('Continue local shop'), findsNothing);
-        expect(
-          await tester.runAsync(() => hasCompanyStoreMarkers(first.db)),
-          isFalse,
         );
         final before = await tester.runAsync(
           () => validationReceipt(first.db, workspace!),
@@ -372,6 +437,7 @@ void main() {
         expect(reopened.installation!.readiness, InstallationReadiness.ready);
         expect(reopened.installation!.namespace, namespace);
         expect(reopened.deviceId, first.deviceId);
+        await expectSeededLocalRoute(reopened, 'cold reopen');
         final after = (await tester.runAsync(
           () => validationReceipt(reopened.db, workspace!),
         ))!;

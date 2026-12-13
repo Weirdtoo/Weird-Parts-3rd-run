@@ -162,11 +162,10 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _foreground = true;
-    } else {
-      _foreground = false;
-      _lock();
+    _foreground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.detached ||
+        (!_foreground && _session == null && _busy)) {
+      unawaited(_lock());
     }
   }
 

@@ -606,6 +606,7 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
       enrollment: widget.enrollment,
       owner: _syncSession,
       peer: peer,
+      peerRosterConsent: true,
     );
     if (!mounted || _closed || (_jobSync?.isRunning ?? false)) {
       available.close();
@@ -640,7 +641,7 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
       },
     );
     setState(
-      () => _status = 'Ready to exchange Jobs with this verified peer while this page is open and unlocked. Either device can choose Sync Now.',
+      () => _status = 'Ready to exchange Jobs with this verified peer while this page is open. Either device can choose Sync Now.',
     );
   }
 
@@ -760,19 +761,11 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.detached) {
       _jobAvailabilityTimer?.cancel();
       _jobSync?.close();
       _channel?.close();
-      _controller.stop(
-        reason: switch (state) {
-          AppLifecycleState.inactive => NearbyTransportStopReason.inactive,
-          AppLifecycleState.hidden => NearbyTransportStopReason.hidden,
-          AppLifecycleState.paused => NearbyTransportStopReason.paused,
-          AppLifecycleState.detached => NearbyTransportStopReason.detached,
-          AppLifecycleState.resumed => NearbyTransportStopReason.requested,
-        },
-      );
+      unawaited(_controller.stop(reason: NearbyTransportStopReason.detached));
       if (mounted) {
         setState(() {
           _closed = true;
@@ -960,7 +953,12 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
                 child: const Text('Accept this additional user'),
               ),
             ],
-            if (_peerMembership != null && (_jobSync == null || !jobsLive))
+            if (_peerMembership != null && (_jobSync == null || !jobsLive)) ...[
+              const Text(
+                'This exchange may share or save approved company member '
+                'certificates for later direct verification. Your user '
+                'permissions stay the same.',
+              ),
               FilledButton(
                 key: const Key('company-jobs-enable-sync'),
                 onPressed: _busy || (_jobSync?.isRunning ?? false)
@@ -968,6 +966,7 @@ class _CompanyJoinPageState extends State<CompanyJoinPage>
                     : () => _run(_enableJobSync),
                 child: const Text('Make Jobs available to this verified peer'),
               ),
+            ],
             if (_jobSync != null)
               FilledButton(
                 key: const Key('company-jobs-sync-now'),

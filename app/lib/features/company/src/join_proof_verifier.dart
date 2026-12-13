@@ -34,6 +34,12 @@ final class JoinProofVerifier {
   int _hits = 0;
   int _verifications = 0;
   int _evictions = 0;
+  int _nonDefaultVerifications = 0;
+
+  int? get deterministicEpoch =>
+      identical(Cryptography.instance, DartCryptography.defaultInstance)
+      ? _nonDefaultVerifications
+      : null;
 
   JoinProofStatistics get statistics => (
     hits: _hits,
@@ -53,6 +59,8 @@ final class JoinProofVerifier {
     final bytes = base64Decode(signatureText);
     if (public.length != 32 || bytes.length != 64) return false;
     final provider = Cryptography.instance;
+    final deterministic = identical(provider, DartCryptography.defaultInstance);
+    if (!deterministic) _nonDefaultVerifications++;
     final algorithm = provider.ed25519();
     final body = canonicalBody();
     final proof = (
@@ -62,9 +70,7 @@ final class JoinProofVerifier {
       signatureText: signatureText,
     );
     // Custom providers may change their verification behavior internally.
-    final reusable =
-        identical(provider, DartCryptography.defaultInstance) &&
-        _domains.contains(domain);
+    final reusable = deterministic && _domains.contains(domain);
     if (reusable && _completed.contains(proof)) {
       _hits++;
       return true;
