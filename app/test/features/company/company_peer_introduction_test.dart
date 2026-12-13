@@ -441,6 +441,59 @@ Future<void> _retryDisableRelay(
   }
 }
 
+/// Return the actual reopened recipient for the company gate widget test.
+Future<({JoinFixture fixture, String disabled, String active})>
+coldRelayWithDuplicateNames() async {
+  final f = await JoinFixture.create();
+  final issuer = f.aEnrollment;
+  final recipient = f.bEnrollment;
+  await _activate(f, recipient);
+  await recipient.signIn(_fixturePin);
+  final db = AppDatabase.forTesting(
+    NativeDatabase(File.fromUri(f.root.uri.resolve('relay-carrier.sqlite'))),
+  );
+  try {
+    final installation = InstallationSecurity(
+      store: JoinActivationStore(),
+      namespace: 'synthetic.disable-relay-carrier',
+    );
+    await installation.start(db);
+    final carrier = CompanyEnrollment(installation: installation, db: db);
+    await _activate(f, carrier);
+    await carrier.signIn(_fixturePin);
+    final ids = <String>[];
+    for (var i = 0; i < 2; i++) {
+      final user = await issuer.createRestrictedUser(
+        owner: f.owner,
+        requestId: const Uuid().v4(),
+        name: 'Riley',
+        pin: _selectedPin,
+      );
+      ids.add(user.userId);
+      await provisionInitialUser(issuer, recipient, user.userId);
+      await provisionInitialUser(issuer, carrier, user.userId);
+    }
+    expect(ids.first, isNot(ids.last));
+    expect((await _sync(issuer, recipient)).complete, isTrue);
+    expect((await _sync(issuer, carrier)).complete, isTrue);
+    await issuer.disableRestrictedUser(
+      owner: f.owner,
+      requestId: const Uuid().v4(),
+      userId: ids.first,
+    );
+    expect((await _sync(issuer, carrier)).complete, isTrue);
+    await issuer.signOut();
+    await f.closeIssuerAndCheckOwnerData();
+    expect(await recipient.isCompanyUserDisabled(ids.first), isFalse);
+    final relay = await _sync(carrier, recipient);
+    expect(relay.complete, isTrue, reason: relay.message);
+    await f.reopenB();
+    return (fixture: f, disabled: ids.first, active: ids.last);
+  } finally {
+    await db.close();
+  }
+}
+
 enum _RelayCase { initial, modern, retry, selected }
 
 void main() {
