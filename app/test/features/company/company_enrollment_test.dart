@@ -267,6 +267,9 @@ void main() {
           );
           view = (await commands.listJobViews(ownerSession: owner)).single;
           expect(view.displayName, 'Legacy rights retained');
+          expect(await commands.listJobSummaries(session: owner), [
+            (id: command.jobId, displayName: 'Legacy rights retained'),
+          ]);
           expect(view.details.notes.value, isNull);
           expect(await commands.canEditJobDetails(owner), isFalse);
           await expectLater(
@@ -305,6 +308,11 @@ void main() {
           commands.listJobs(ownerSession: owner),
           throwsA(isA<JobLineRefusal>()),
         );
+        await expectLater(
+          commands.listJobSummaries(session: owner),
+          throwsA(isA<JobLineRefusal>()),
+        );
+        expect(await targetDb.select(targetDb.companyJobs).get(), isEmpty);
         await expectLater(
           commands.renameJob(
             RenameJob(

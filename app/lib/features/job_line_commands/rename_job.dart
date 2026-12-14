@@ -164,14 +164,24 @@ final class CompanyJobNameCandidate {
   final String name, operationId, originalUserId, originalDeviceId;
 }
 
-final class CompanyJobView {
+final class CompanyJobView extends _JobNameResolution {
   CompanyJobView._(
     this.baseJob,
     this.creationDigest,
     List<_NameOperation> operations,
     this.details,
     this.lifecycle,
-  ) {
+  ) : super(baseJob.name, operations);
+
+  final CompanyJobLifecycleView lifecycle;
+  final Job baseJob;
+  final CompanyJobDetailsView details;
+  final String creationDigest;
+}
+
+// Both projections use the same last-agreed name during a conflict.
+class _JobNameResolution {
+  _JobNameResolution(String original, List<_NameOperation> operations) {
     final referenced = operations
         .expand((op) => op.command.observedHeads)
         .toSet();
@@ -182,7 +192,7 @@ final class CompanyJobView {
     candidates = List.unmodifiable(heads.map(CompanyJobNameCandidate._));
     final values = candidates.map((c) => c.name).toSet();
     resolvedName = values.isEmpty
-        ? baseJob.name
+        ? original
         : values.length == 1
         ? values.single
         : null;
@@ -198,7 +208,7 @@ final class CompanyJobView {
     for (final head in heads.skip(1)) {
       common.retainAll(ancestors(head.commitment));
     }
-    var agreed = baseJob.name;
+    var agreed = original;
     while (common.isNotEmpty) {
       final frontier = common
           .where(
@@ -220,10 +230,6 @@ final class CompanyJobView {
     }
     lastAgreedName = resolvedName ?? agreed;
   }
-  final CompanyJobLifecycleView lifecycle;
-  final Job baseJob;
-  final CompanyJobDetailsView details;
-  final String creationDigest;
   late final List<String> nameHeads;
   late final List<CompanyJobNameCandidate> candidates;
   late final String? resolvedName;
@@ -819,7 +825,12 @@ extension CompanyJobNameCommands on CompanyJobCommands {
     CompanyJobSyncAvailability? availability,
   }) async {
     await requireSyncPermission(ownerSession, availability: availability);
-    final scope = ownerSession.identity;
+    final rows = await _verifiedNames(ownerSession.identity);
+    await requireSyncPermission(ownerSession, availability: availability);
+    return rows;
+  }
+
+  Future<List<CompanyJobName>> _verifiedNames(CompanyIdentity scope) async {
     final rows =
         await (_db.select(_db.companyJobNames)
               ..where(
@@ -836,7 +847,6 @@ extension CompanyJobNameCommands on CompanyJobCommands {
     for (final row in rows) {
       await _verifyNameRecord(row, verified: verified);
     }
-    await requireSyncPermission(ownerSession, availability: availability);
     return rows;
   }
 
@@ -858,48 +868,83 @@ extension CompanyJobNameCommands on CompanyJobCommands {
 
   Future<List<CompanyJobView>> listJobViews({
     required CompanySession ownerSession,
-  }) async {
-    final jobs = await listJobs(ownerSession: ownerSession);
-    final names = await nameSyncHoldings(ownerSession: ownerSession);
-    final details = await detailsSyncHoldings(ownerSession: ownerSession);
-    await lifecycleSyncHoldings(ownerSession: ownerSession);
-    final result = <CompanyJobView>[];
-    for (final job in jobs) {
-      final base = await (_db.select(
-        _db.companyJobs,
-      )..where((t) => t.jobId.equals(job.id))).getSingle();
-      result.add(
-        CompanyJobView._(
+  }) => _readJobs(
+    ownerSession,
+    CompanyJobRead.history,
+    () => _projectJobs<CompanyJobView>(
+      ownerSession.identity,
+      (job, digest, names, lifecycle, details) => CompanyJobView._(
+        job,
+        digest,
+        names,
+        CompanyJobDetailsView._(
           job,
-          _operationDigest(base.operationBytes),
-          names
+          details
               .where((r) => r.jobId == job.id)
               .map(
-                (r) => _NameOperation.parse(
+                (r) => _DetailsOperation.parse(
                   Uint8List.fromList(utf8.encode(r.operationBytes)),
                 ),
               )
               .toList(),
-          CompanyJobDetailsView._(
-            job,
-            details
-                .where((r) => r.jobId == job.id)
-                .map(
-                  (r) => _DetailsOperation.parse(
-                    Uint8List.fromList(utf8.encode(r.operationBytes)),
-                  ),
-                )
-                .toList(),
-          ),
-          await _loadJobGraph(
-            _db,
-            base.companyId,
-            base.shopId,
-            job.id,
-            _operationDigest(base.operationBytes),
-          ),
         ),
+        lifecycle,
+      ),
+    ),
+  );
+
+  Future<List<CompanyJobSummary>> listJobSummaries({
+    required CompanySession session,
+  }) => _readJobs(
+    session,
+    CompanyJobRead.summary,
+    () => _projectJobs<CompanyJobSummary>(
+      session.identity,
+      (job, _, names, lifecycle, _) {
+        if (lifecycle.state != CompanyJobLifecycleState.live) return null;
+        final name = _JobNameResolution(job.name, names);
+        return (id: job.id, displayName: name.displayName);
+      },
+    ),
+  );
+
+  // Validate the same signed graph for both reads. Only the Owner projection
+  // builds a details view with private values and conflict alternatives.
+  Future<List<T>> _projectJobs<T extends Object>(
+    CompanyIdentity scope,
+    T? Function(
+      Job job,
+      String digest,
+      List<_NameOperation> names,
+      CompanyJobLifecycleView lifecycle,
+      List<CompanyJobDetail> details,
+    ) project,
+  ) async {
+    final jobs = await _verifiedJobs(scope);
+    final names = await _verifiedNames(scope);
+    final details = await _verifiedDetails(scope);
+    await _verifiedLifecycles(scope);
+    final result = <T>[];
+    for (final job in jobs) {
+      final base = await (_db.select(
+        _db.companyJobs,
+      )..where((t) => t.jobId.equals(job.id))).getSingle();
+      final digest = _operationDigest(base.operationBytes);
+      final projected = project(
+        job,
+        digest,
+        names
+            .where((r) => r.jobId == job.id)
+            .map(
+              (r) => _NameOperation.parse(
+                Uint8List.fromList(utf8.encode(r.operationBytes)),
+              ),
+            )
+            .toList(),
+        await _loadJobGraph(_db, base.companyId, base.shopId, job.id, digest),
+        details,
       );
+      if (projected != null) result.add(projected);
     }
     return result;
   }

@@ -20,12 +20,32 @@ class CompanyJobsPanel extends StatefulWidget {
   final VoidCallback? onInitialLoadFinished;
 
   @override
-  State<CompanyJobsPanel> createState() => _CompanyJobsPanelState();
+  State<CompanyJobsPanel> createState() => _JobsPanelHostState();
 }
 
-class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
+class _JobsPanelHostState extends State<CompanyJobsPanel> {
+  @override
+  Widget build(BuildContext context) =>
+      _SessionJobsPanel(widget, key: ObjectKey(widget.owner));
+}
+
+// Discard all editing state and cached history even if the caller reuses the
+// public panel's key across sign-ins.
+class _SessionJobsPanel extends StatefulWidget {
+  const _SessionJobsPanel(this.panel, {required super.key});
+  final CompanyJobsPanel panel;
+  CompanyJobCommands get commands => panel.commands;
+  CompanySession get owner => panel.owner;
+  VoidCallback? get onInitialLoadFinished => panel.onInitialLoadFinished;
+
+  @override
+  State<_SessionJobsPanel> createState() => _CompanyJobsPanelState();
+}
+
+class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   final _name = TextEditingController();
   List<CompanyJobView> _jobs = const [];
+  List<CompanyJobSummary> _summaries = const [];
   final _editName = TextEditingController();
   CompanyJobView? _editing;
   RenameJob? _pendingRename;
@@ -58,7 +78,22 @@ class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
   }
 
   Future<void> _load() async {
+    final session = widget.owner;
     try {
+      if (session is RestrictedUserSession) {
+        final summaries = await widget.commands.listJobSummaries(
+          session: session,
+        );
+        if (!mounted || !identical(widget.owner, session) || !session.isValid) {
+          return;
+        }
+        setState(() {
+          _summaries = summaries;
+          _available = true;
+          _loading = false;
+        });
+        return;
+      }
       final jobs = await widget.commands.listJobViews(
         ownerSession: widget.owner,
       );
@@ -123,8 +158,8 @@ class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
           }
         }
       }
-      await widget.commands.requireSyncPermission(widget.owner);
-      if (!mounted || !widget.owner.isValid) return;
+      await widget.commands.requireJobRead(session, CompanyJobRead.history);
+      if (!mounted || !identical(widget.owner, session) || !session.isValid) return;
       setState(() {
         _jobs = jobs;
         _lifecycleReasons = lifecycleReasons;
@@ -141,6 +176,7 @@ class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
       if (!mounted) return;
       setState(() {
         _jobs = const [];
+        _summaries = const [];
         _available = false;
         _loading = false;
         _error = error is JobLineRefusal
@@ -547,7 +583,8 @@ class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
                 child: const Text('Cancel name edit'),
               ),
           ],
-          if (_jobs.isEmpty) const Text('No company Jobs yet.'),
+          if (_jobs.isEmpty && _summaries.isEmpty)
+            const Text('No company Jobs yet.'),
           if (_pendingLifecycle != null) ...[
             Text(
               'Pending lifecycle choice for Job ${_pendingLifecycle!.jobId}',
@@ -561,6 +598,12 @@ class _CompanyJobsPanelState extends State<CompanyJobsPanel> {
           Column(
             key: const Key('company-jobs-list'),
             children: [
+              for (final summary in _summaries)
+                ListTile(
+                  key: Key('company-job-${summary.id}'),
+                  title: Text(summary.displayName),
+                  subtitle: Text('Job ID: ${summary.id}'),
+                ),
               for (final job in _jobs.where(
                 (j) => j.lifecycle.state != CompanyJobLifecycleState.deleted,
               ))

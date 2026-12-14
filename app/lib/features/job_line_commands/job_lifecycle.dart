@@ -1083,7 +1083,12 @@ extension CompanyJobLifecycleCommands on CompanyJobCommands {
     CompanyJobSyncAvailability? availability,
   }) async {
     await requireSyncPermission(ownerSession, availability: availability);
-    final scope = ownerSession.identity;
+    final rows = await _verifiedLifecycles(ownerSession.identity);
+    await requireSyncPermission(ownerSession, availability: availability);
+    return rows;
+  }
+
+  Future<List<CompanyJobLifecycle>> _verifiedLifecycles(CompanyIdentity scope) async {
     final rows =
         await (_db.select(_db.companyJobLifecycles)
               ..where(
@@ -1100,7 +1105,6 @@ extension CompanyJobLifecycleCommands on CompanyJobCommands {
     for (final row in rows) {
       await _verifyLifecycleRecord(row, verified: verified);
     }
-    await requireSyncPermission(ownerSession, availability: availability);
     return rows;
   }
 
