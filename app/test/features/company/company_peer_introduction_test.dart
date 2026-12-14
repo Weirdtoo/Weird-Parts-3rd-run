@@ -494,13 +494,17 @@ coldRelayWithDuplicateNames() async {
   }
 }
 
-enum _RelayCase { initial, modern, retry, selected }
+enum _RelayCase { initial, destinationFirst, modern, retry, selected }
 
 void main() {
   for (final (name, scenario) in const [
     (
       'an enrolled member relays a signed disablement after issuer closes',
       _RelayCase.initial,
+    ),
+    (
+      'issuer closed relay retains receipts when destination is provisioned before carrier',
+      _RelayCase.destinationFirst,
     ),
     (
       'an enrolled member relays a signed terminal user state after issuer closes',
@@ -548,16 +552,77 @@ void main() {
         pin: _selectedPin,
       );
       final userId = target.userId;
-      await provisionInitialUser(issuer, first, userId);
-      await provisionInitialUser(issuer, second, userId);
+      final destinationFirst = scenario == _RelayCase.destinationFirst;
+      if (destinationFirst) {
+        await provisionInitialUser(issuer, second, userId);
+        expect(
+          (await issuer.userProvisionStatus(
+            fixture.owner,
+            userId: userId,
+          ))!.confirmed,
+          isTrue,
+        );
+        expect(
+          (await issuer.userProvisionStatus(
+            fixture.owner,
+            userId: userId,
+          ))!.targetDeviceId,
+          recipient,
+        );
+        expect(await db.select(db.companyUserDeliveries).get(), isEmpty);
+        expect(await db.select(db.companyUserCredentialGrants).get(), isEmpty);
+        expect(
+          await fixture.aDb
+              .select(fixture.aDb.companyUserCredentialGrants)
+              .get(),
+          hasLength(1),
+        );
+        await provisionInitialUser(issuer, first, userId);
+      } else {
+        await provisionInitialUser(issuer, first, userId);
+        await provisionInitialUser(issuer, second, userId);
+      }
       expect((await _sync(issuer, first)).complete, isTrue);
       expect((await _sync(issuer, second)).complete, isTrue);
       expect(await _retained(first), contains(recipient));
       expect(await _retained(second), contains(source));
       final grants = await db.select(db.companyUserCredentialGrants).get();
-      expect(grants.where((row) => row.userId == userId), isNotEmpty);
       final initial = await db.select(db.companyUserDeliveries).get();
-      expect(initial.where((row) => row.userId == userId), isNotEmpty);
+      final carrier = fixture.bDb;
+      final original = fixture.aDb;
+      final authorityId = fixture.owner.identity.deviceId;
+      Map receiptBody(CompanyUserDelivery row) =>
+          jsonDecode(row.receiptBytes)['body'] as Map;
+      Future<List<CompanyUserDelivery>> deliveries(
+        AppDatabase database,
+      ) async => (await database.select(database.companyUserDeliveries).get())
+          .where((e) => e.userId == userId)
+          .toList();
+      late final CompanyUserDelivery installed;
+      late final CompanyUserDelivery terminal;
+      if (destinationFirst) {
+        expect(grants, isEmpty);
+        expect(initial, isEmpty);
+        installed = (await deliveries(carrier)).single;
+        expect(
+          receiptBody(installed)['kind'],
+          'company.user.initial-provision.installed@2',
+        );
+        expect(installed.sourceDeviceId, authorityId);
+        expect(installed.peerDeviceId, source);
+        expect((await deliveries(original)).single, installed);
+        final carrierAuth =
+            (await carrier.select(carrier.companyUserCredentialGrants).get())
+                .single;
+        final issuerGrants = await original
+            .select(original.companyUserCredentialGrants)
+            .get();
+        expect(issuerGrants, hasLength(3));
+        expect(issuerGrants, contains(carrierAuth));
+      } else {
+        expect(grants.where((row) => row.userId == userId), isNotEmpty);
+        expect(initial.where((row) => row.userId == userId), isNotEmpty);
+      }
 
       if (version == 2) {
         await issuer.resetRestrictedUserPin(
@@ -575,6 +640,19 @@ void main() {
       );
       final direct = await _sync(issuer, first);
       expect(direct.complete, isTrue, reason: direct.message);
+      if (destinationFirst) {
+        final records = await deliveries(original);
+        expect(records, hasLength(2));
+        expect(records, contains(installed));
+        terminal = records.singleWhere(
+          (e) => receiptBody(e)['kind'] == 'company.user.disable.receipt@1',
+        );
+        expect(terminal.sourceDeviceId, authorityId);
+        expect(terminal.peerDeviceId, source);
+        expect(terminal.bindingCommitment, isNot(installed.bindingCommitment));
+        expect((await deliveries(carrier)).single, installed);
+        expect(await deliveries(db), isEmpty);
+      }
       final sent = (await first.userLifecycleStatus(userId: userId))!;
       expect(sent.disabled, isTrue);
       expect(sent.credentialVersion, version);
@@ -667,7 +745,10 @@ void main() {
       final receipt = await relayReceipt(db);
       expect(receipt.receiptBytes, isNotEmpty);
 
-      Future<void> expectDisabled(CompanyEnrollment member) async {
+      Future<void> expectDisabled(
+        CompanyEnrollment member, {
+        bool replayed = false,
+      }) async {
         final status = (await member.userLifecycleStatus(userId: userId))!;
         expect(status.disabled, isTrue);
         expect(status.credentialVersion, version);
@@ -683,6 +764,36 @@ void main() {
         );
         expect(await relayReceipt(db), receipt);
         expect(await relayReceipt(fixture.bDb), receipt);
+        if (destinationFirst) {
+          final body = receiptBody(receipt);
+          final incoming = receiptBody(terminal);
+          expect(body['kind'], 'company.user.disable.receipt@1');
+          expect(body['decision'], incoming['decision']);
+          expect(body['request'], incoming['request']);
+          expect(body['source'], incoming['recipient']);
+          expect((body['recipient'] as List).first, recipient);
+          expect(
+            (body['recipient'] as List)[4],
+            member.installation.receivingStoreGeneration!.value,
+          );
+          final both = await deliveries(carrier);
+          expect(both, contains(installed));
+          final destinationRows = await deliveries(db);
+          expect(
+            both.where((e) => e != installed),
+            unorderedEquals(destinationRows),
+          );
+          // Only the replay can acknowledge the same decision in reverse.
+          expect(destinationRows, hasLength(replayed ? 2 : 1));
+          for (final reverse in destinationRows.where((e) => e != receipt)) {
+            final back = receiptBody(reverse);
+            expect(back['kind'], body['kind']);
+            expect(back['decision'], body['decision']);
+            expect(back['request'], body['request']);
+            expect(back['recipient'], body['source']);
+            expect(back['source'], body['recipient']);
+          }
+        }
       }
 
       Future<void> expectRefusal(CompanyEnrollment member) async {
@@ -712,7 +823,7 @@ void main() {
       final replay = await _sync(first, cold);
       expect(replay.complete, isTrue, reason: replay.message);
       expect(cold.currentCompanySession, same(owner));
-      await expectDisabled(cold);
+      await expectDisabled(cold, replayed: true);
       if (scenario == _RelayCase.retry) {
         // A later direct delivery must retain both earlier hops.
         final original = Map.of(fixture.aStore.states);
