@@ -897,7 +897,10 @@ bool companyUserValidationHostAllowed({
 }) => switch ((operatingSystem, roleName)) {
   ('windows', 'sender') || ('macos', 'receiver') => true,
   ('windows', 'receiver') =>
-    run == 'g2-users-20261109-peer-member-win' &&
+    // Preserve #189's protected installation. The issuer-closed #197
+    // relay uses a separate, explicitly named ordinary receiver.
+    (run == 'g2-users-20261109-peer-member-win' ||
+            run == 'g2-users-20261212-g3-197-win') &&
         !disabledApiProbe &&
         !networkDiagnostic,
   _ => false,

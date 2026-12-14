@@ -671,11 +671,58 @@ final class _CreatedJobRun {
 
 final class CompanyCreatedJobSync {
   String? _lifecycleProfileRun;
+  String? _offeredStore;
   var _peerRosterReceive = _PeerRosterReceive();
   String? _lifecyclePolicyRun;
   String? _lifecycleReadyRun;
   bool _lifecycleMore = false;
   VerifiedUserLifecycleTarget? _lifecycleTarget;
+  ({String kind, String reference})? _expectedPolicyAck;
+
+  // Keep only a reference to the public decision, never the credential envelope.
+  static ({String kind, String reference})? _policyAckFor(
+    Map<String, Object?>? policy,
+  ) {
+    if (policy == null) return null;
+    if (policy['kind'] == 'company.user.state.policy@1') {
+      return (
+        kind: 'company.user.state.receipt@1',
+        reference: _joinDigest(_decodeUserJson(policy['state'] as String)),
+      );
+    }
+    return (
+      kind: 'company.user.disable.receipt@1',
+      reference: (policy['disable'] as List)[1] as String,
+    );
+  }
+
+  Future<void> _acceptPolicyAck(
+    Object? receipt,
+    VerifiedUserLifecycleTarget target,
+    ({String kind, String reference})? expected,
+  ) async {
+    if (expected == null && receipt == null) return;
+    final body = receipt is Map ? receipt['body'] : null;
+    if (expected == null ||
+        receipt is! Map ||
+        body is! Map ||
+        body['kind'] != expected.kind ||
+        body[expected.kind == 'company.user.state.receipt@1'
+                ? 'certificate'
+                : 'request'] !=
+            expected.reference) {
+      throw const CompanyBootstrapRefusal(
+        'Missing or unexpected user policy receipt',
+      );
+    }
+    await availability.enrollment.acceptUserDisableReceipt(
+      Map<String, Object?>.from(receipt),
+      availability.peer,
+      userId: target.userId,
+      target: target,
+    );
+  }
+
   Set<String> _lifecycleUsers = {};
   Set<String> _lifecycleLocalUsers = {};
   Set<String> _lifecycleRemoteUsers = {};
@@ -1099,10 +1146,29 @@ final class CompanyCreatedJobSync {
     'store': _installation.receivingStoreGeneration!.value,
   };
 
-  void _readSummary(Map<String, Object?> data) {
+  static String _checkOfferedStore(
+    String? previous,
+    VerifiedUserLifecycleTarget target,
+  ) {
+    final store = target._binding[4] as String;
+    if (previous != null && previous != store) {
+      throw const CompanyBootstrapRefusal('User lifecycle store changed');
+    }
+    return store;
+  }
+
+  void _readSummary(Map<String, Object?> data, String? offeredStore) {
     _joinObject(data, {'inventory', 'store'});
-    _remoteStore = _joinId(data, 'store');
+    final store = _joinId(data, 'store');
+    // Empty user rosters have no lifecycle offer. Otherwise the inventory
+    // must belong to the receiving generation that just settled policy.
+    if (offeredStore != null && offeredStore != store) {
+      throw const CompanyBootstrapRefusal(
+        'Job inventory differs from lifecycle store',
+      );
+    }
     _remote = CreatedJobHoldingsInventory.remote(data['inventory']);
+    _remoteStore = store;
   }
 
   Map<String, Object?> _holdingsPage(int ordinal) {
@@ -1454,7 +1520,8 @@ final class CompanyCreatedJobSync {
           data['capacity'] is! int ||
           data['capacity'] != kCompanyUserCapacity ||
           _activeRun != null ||
-          (_lifecycleProfileRun == body['run'] && _peerRosterReceive.started)) {
+          _lifecycleProfileRun == body['run'] ||
+          _retiredRuns.contains(body['run'])) {
         throw const CompanyBootstrapRefusal(
           'Unsupported or busy Job user profile',
         );
@@ -1472,10 +1539,12 @@ final class CompanyCreatedJobSync {
       _lifecycleLocalUsers = localUsers.toSet();
       _lifecycleFinished.clear();
       _lifecycleProfileRun = body['run'] as String;
+      _offeredStore = null;
       _peerRosterReceive = _PeerRosterReceive();
       _lifecycleReadyRun = users.isEmpty ? body['run'] as String : null;
       _lifecyclePolicyRun = null;
       _lifecycleTarget = null;
+      _expectedPolicyAck = null;
       _lifecycleMore = false;
       return _seal(wire['request'] as String, {
         'action': 'profile.reply',
@@ -1490,6 +1559,7 @@ final class CompanyCreatedJobSync {
     if (action == 'peerRoster') {
       if (_lifecycleProfileRun != body['run'] ||
           _lifecycleTarget != null ||
+          _lifecycleFinished.isNotEmpty ||
           _activeRun != null) {
         throw const CompanyBootstrapRefusal(
           'Peer roster exchange is out of order',
@@ -1541,19 +1611,26 @@ final class CompanyCreatedJobSync {
       Map<String, Object?> result;
       if (action == 'policyOffer') {
         _joinObject(data, {'offer'});
-        _lifecycleTarget = await enrollment.verifyUserLifecycleOffer(
+        if (_lifecycleTarget != null) {
+          throw const CompanyBootstrapRefusal(
+            'Previous user policy is unfinished',
+          );
+        }
+        final offeredTarget = await enrollment.verifyUserLifecycleOffer(
           Map<String, Object?>.from(data['offer'] as Map),
           peer,
         );
-        final userId = _lifecycleTarget!.userId;
+        final userId = offeredTarget.userId;
         if (!_lifecycleUsers.contains(userId) ||
             _lifecycleFinished.contains(userId) ||
             (_lifecycleRemoteUsers.contains(userId) &&
-                _lifecycleTarget!._checkpoint == null)) {
+                offeredTarget._checkpoint == null)) {
           throw const CompanyBootstrapRefusal(
             'Lifecycle user is outside the negotiated roster',
           );
         }
+        _offeredStore = _checkOfferedStore(_offeredStore, offeredTarget);
+        _lifecycleTarget = offeredTarget;
         _lifecyclePolicyRun = null;
         result = {
           'offer': await enrollment.createUserLifecycleOffer(
@@ -1568,17 +1645,27 @@ final class CompanyCreatedJobSync {
         }
         if (action == 'policy') {
           _joinObject(data, {'policy'});
+          if (_lifecyclePolicyRun != null) {
+            throw const CompanyBootstrapRefusal(
+              'Previous user policy awaits acknowledgment',
+            );
+          }
+          final incoming = data['policy'] == null
+              ? null
+              : Map<String, Object?>.from(data['policy'] as Map);
+          final replyDue =
+              incoming == null ||
+              !incoming.containsKey('disable') ||
+              await enrollment._needsDisableReply(peer, target);
           final receipt = await enrollment.acceptUserDisablePolicy(
-            data['policy'] == null
-                ? null
-                : Map<String, Object?>.from(data['policy'] as Map),
+            incoming,
             peer,
             target,
           );
-          final outgoingPolicy = await enrollment.prepareUserDisablePolicy(
-            peer,
-            target,
-          );
+          final outgoingPolicy = replyDue
+              ? await enrollment.prepareUserDisablePolicy(peer, target)
+              : null;
+          _expectedPolicyAck = _policyAckFor(outgoingPolicy);
           _lifecycleMore =
               _lifecycleMore ||
               (data['policy'] is Map &&
@@ -1597,15 +1684,12 @@ final class CompanyCreatedJobSync {
             );
           }
           _joinObject(data, {'receipt'});
-          await enrollment.acceptUserDisableReceipt(
-            data['receipt'] == null
-                ? null
-                : Map<String, Object?>.from(data['receipt'] as Map),
-            peer,
-            userId: target.userId,
-          );
-          _lifecycleFinished.add(target.userId);
+          await _acceptPolicyAck(data['receipt'], target, _expectedPolicyAck);
           await _requireUserRoster(_lifecycleLocalUsers);
+          _lifecycleFinished.add(target.userId);
+          _lifecycleTarget = null;
+          _expectedPolicyAck = null;
+          _lifecyclePolicyRun = null;
           if (!_lifecycleMore &&
               _lifecycleFinished.containsAll(_lifecycleUsers)) {
             _lifecycleReadyRun = body['run'] as String;
@@ -1668,9 +1752,9 @@ final class CompanyCreatedJobSync {
     Map<String, Object?> result;
     if (action == 'start') {
       atStage(CreatedJobSyncStage.localInventory);
+      _readSummary(data, _offeredStore);
       await _freeze(run);
       _requireRun(run);
-      _readSummary(data);
       _served.clear();
       _confirmed.clear();
       result = _summary();
@@ -2145,6 +2229,7 @@ final class CompanyCreatedJobSync {
         );
       }
       peerRosterMore = await _exchangePeerRoster();
+      String? offeredStore;
       for (final userId in users) {
         await _requireUserRoster(localUsers);
         final offered = _joinObject(
@@ -2166,6 +2251,7 @@ final class CompanyCreatedJobSync {
             'Lifecycle reply targets another user',
           );
         }
+        offeredStore = _checkOfferedStore(offeredStore, target);
         final outgoingPolicy = await enrollment.prepareUserDisablePolicy(
           peer,
           target,
@@ -2174,12 +2260,10 @@ final class CompanyCreatedJobSync {
           await _rpc('policy', {'policy': outgoingPolicy}),
           {'policy', 'receipt'},
         );
-        await enrollment.acceptUserDisableReceipt(
-          policy['receipt'] == null
-              ? null
-              : Map<String, Object?>.from(policy['receipt'] as Map),
-          peer,
-          userId: userId,
+        await _acceptPolicyAck(
+          policy['receipt'],
+          target,
+          _policyAckFor(outgoingPolicy),
         );
         final receipt = await enrollment.acceptUserDisablePolicy(
           policy['policy'] == null
@@ -2204,7 +2288,7 @@ final class CompanyCreatedJobSync {
       _requireRun(run);
       _status('Comparing verified Job holdings.');
       stage = CreatedJobSyncStage.startRequest;
-      _readSummary(await _rpc('start', _summary()));
+      _readSummary(await _rpc('start', _summary()), offeredStore);
       stage = CreatedJobSyncStage.holdings;
       for (var i = 0; i < _local!.pages; i++) {
         await _rpc('holdings', _holdingsPage(i));

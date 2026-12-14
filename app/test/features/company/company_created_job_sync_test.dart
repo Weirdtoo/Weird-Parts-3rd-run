@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +23,8 @@ import 'company_join_test.dart'
         expectJoinProtectedUnchanged,
         canonicalJoinTest,
         advanceJoinFloor;
+import 'company_user_initial_provision_test.dart' show initialProvisionBundle;
+import 'company_users_test.dart' show readSyncFrame;
 
 Future<CompanyJobSyncAvailability> receiverAvailability(
   JoinFixture f,
@@ -339,6 +342,140 @@ void main() {
     );
     expectJoinProtectedUnchanged(f.aStore, aBefore);
   });
+
+  test(
+    'responder withholds inventory until the required disable receipt verifies',
+    () async {
+      final f = await JoinFixture.create();
+      await activateFixtureB(f, acknowledge: true);
+      final user = await f.aEnrollment.createRestrictedUser(
+        owner: f.owner,
+        requestId: const Uuid().v4(),
+        name: 'Disable receipt subject',
+        pin: Random.secure().nextInt(100000000).toString().padLeft(8, '0'),
+      );
+      final pair = await openSyncPair(f);
+      final aPeer = pair.a.availability.peer;
+      final bPeer = pair.b.availability.peer;
+      final bundle = await initialProvisionBundle(
+        f.aEnrollment,
+        f.bEnrollment,
+        user.userId,
+        aPeer,
+        bPeer,
+      );
+      await f.aEnrollment.acceptUserProvisionReceipt(
+        await f.bEnrollment.acceptUserProvision(bundle, peer: bPeer),
+        peer: aPeer,
+        userId: user.userId,
+      );
+      await f.aEnrollment.disableRestrictedUser(
+        owner: f.owner,
+        userId: user.userId,
+        requestId: const Uuid().v4(),
+      );
+
+      // B initiates. A must deliver its decision in the reverse policy leg.
+      final channel = pair.b.controller.pairedJoinSession!;
+      final recipient = base64Encode(f.a.identity!.publicKey);
+      final run = const Uuid().v4();
+      Future<Map<String, Object?>> send(String action, Object data) async {
+        final wire = await syncAttackWire(
+          channel,
+          recipient,
+          run,
+          action,
+          data,
+        );
+        final reply = await readSyncFrame(channel, await pair.a.receive(wire));
+        expect(reply['action'], '$action.reply');
+        expect(reply['run'], run);
+        return Map<String, Object?>.from(reply['data'] as Map);
+      }
+
+      await send('profile', {
+        'profile': '$kCompanyUserProfile/job.create.authorization@4',
+        'capacity': kCompanyUserCapacity,
+        'users': [user.userId],
+      });
+      final offer = await send('policyOffer', {
+        'offer': await f.bEnrollment.createUserLifecycleOffer(
+          bPeer,
+          userId: user.userId,
+        ),
+      });
+      final source = await f.bEnrollment.verifyUserLifecycleOffer(
+        Map<String, Object?>.from(offer['offer'] as Map),
+        bPeer,
+      );
+      final reply = await send('policy', {'policy': null});
+      final receipt = (await f.bEnrollment.acceptUserDisablePolicy(
+        Map<String, Object?>.from(reply['policy'] as Map),
+        bPeer,
+        source,
+      ))!;
+      expect(
+        (receipt['body'] as Map)['kind'],
+        'company.user.disable.receipt@1',
+      );
+      final grants = await f.aDb
+          .select(f.aDb.companyUserCredentialGrants)
+          .get();
+      expect(grants.where((g) => g.userId == user.userId), isNotEmpty);
+      final sql = await sqlSnapshot(f.aDb);
+      final protected = Map.of(f.aStore.states);
+      final start = {
+        'inventory': CreatedJobHoldingsInventory.local([]).meta,
+        'store': f.b.receivingStoreGeneration!.value,
+      };
+      Matcher refusal(String message) => throwsA(
+        isA<CompanyBootstrapRefusal>().having(
+          (e) => e.message,
+          'message',
+          message,
+        ),
+      );
+      final corrupt = base64Decode(receipt['signature'] as String);
+      corrupt[32] ^= 1;
+      for (final (ack, reason) in [
+        (null, 'Missing or unexpected user policy receipt'),
+        (
+          {...receipt, 'signature': base64Encode(corrupt)},
+          'Join signature refused',
+        ),
+      ]) {
+        await expectLater(send('policyAck', {'receipt': ack}), refusal(reason));
+        await expectLater(
+          send('start', start),
+          refusal('Persist compatible user lifecycle state before inventory'),
+        );
+        expect(await sqlSnapshot(f.aDb), sql);
+        expectJoinProtectedUnchanged(f.aStore, protected);
+      }
+
+      // A real receipt closes the policy leg only for the advertised store.
+      await send('policyAck', {'receipt': receipt});
+      final status = await f.aEnrollment.userLifecycleStatus(
+        userId: user.userId,
+      );
+      expect(status!.confirmed, isTrue);
+      final confirmed = Map.of(f.aStore.states);
+      await expectLater(
+        send('start', {...start, 'store': const Uuid().v4()}),
+        refusal('Job inventory differs from lifecycle store'),
+      );
+      expect(await sqlSnapshot(f.aDb), sql);
+      expectJoinProtectedUnchanged(f.aStore, confirmed);
+
+      // A fresh run on this Pair can still use the real receiving store.
+      final recovered = await pair.b.syncNow();
+      expect(recovered.complete, isTrue, reason: recovered.failure?.message);
+      expect(
+        await f.aDb.select(f.aDb.companyUserCredentialGrants).get(),
+        unorderedEquals(grants),
+      );
+    },
+  );
 
   test('creation confirmation survives a pending owner edit while whole-Job confirmation waits', () async {
     final f = await JoinFixture.create(allowOwnerAdditions: true);

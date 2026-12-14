@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
+import 'package:wired_parts/features/company/company_gate.dart';
 import 'package:wired_parts/features/company/company_join_page.dart';
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/nearby/nearby_controller.dart';
@@ -11,10 +12,65 @@ import 'company_join_test.dart'
     show JoinFixture, activateFixtureB, joinChannels, sqlSnapshot;
 import 'company_join_widget_test.dart'
     show JoinLoopbackHttpOverrides, joinWidgetSignal;
+import 'company_peer_introduction_test.dart' show coldRelayWithDuplicateNames;
 import 'company_user_initial_provision_test.dart'
     show protectedUnchanged, provisionInitialUser, thirdInstallation;
 
 void main() {
+  testWidgets(
+    'reopened gate disables only the relayed identity with a duplicate name',
+    (tester) async {
+      final setup = (await tester.runAsync(
+        () => HttpOverrides.runWithHttpOverrides(
+          coldRelayWithDuplicateNames,
+          JoinLoopbackHttpOverrides(),
+        ),
+      ))!;
+      final f = setup.fixture;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CompanyBootstrapGate(db: f.bDb, installation: f.b),
+        ),
+      );
+      final selector = find.byKey(const Key('company-user-selector'));
+      await joinWidgetSignal(tester, () => selector.evaluate().isNotEmpty);
+      final dropdown = tester.widget<DropdownButton<String>>(
+        find.descendant(
+          of: selector,
+          matching: find.byWidgetPredicate(
+            (widget) => widget is DropdownButton<String>,
+          ),
+        ),
+      );
+      final disabled = dropdown.items!.singleWhere(
+        (i) => i.value == setup.disabled,
+      );
+      final active = dropdown.items!.singleWhere(
+        (i) => i.value == setup.active,
+      );
+      expect(disabled.enabled, isFalse);
+      expect(
+        (disabled.child as Text).data,
+        'Riley — ${setup.disabled} (disabled)',
+      );
+      expect(active.enabled, isTrue);
+      expect((active.child as Text).data, 'Riley — ${setup.active}');
+      expect(dropdown.value, f.owner.identity.userId);
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Riley — ${setup.active}').last);
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<FormFieldState<String>>(selector).value,
+        setup.active,
+      );
+      expect(find.byKey(const Key('company-signin')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(f.closeAndCheckOwnerData);
+    },
+    timeout: const Timeout(Duration(minutes: 4)),
+  );
+
   testWidgets(
     'retained third installation accepts existing user only after consent while first user stays selected',
     (tester) => HttpOverrides.runWithHttpOverrides(() async {

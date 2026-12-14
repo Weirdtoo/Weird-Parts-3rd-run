@@ -578,28 +578,42 @@ extension CompanyUserPinTransfer on CompanyEnrollment {
   Future<void> _saveUserPinDelivery(
     CompanyUserStateCertificate state,
     Map<String, Object?> receipt,
+  ) => _saveUserDelivery(state.userId, state.publicHead, receipt);
+
+  String _deliveryBinding(Map<dynamic, dynamic> body) =>
+      _joinDigest({'source': body['source'], 'recipient': body['recipient']});
+
+  Future<CompanyUserDelivery?> _readUserDelivery(
+    String userId,
+    String publicHead,
+    String binding,
+  ) =>
+      (db.select(db.companyUserDeliveries)..where(
+            (t) =>
+                t.companyId.equals(
+                  installation._record!.companyTrust!.companyId.value,
+                ) &
+                t.userId.equals(userId) &
+                t.publicHead.equals(publicHead) &
+                t.bindingCommitment.equals(binding),
+          ))
+          .getSingleOrNull();
+
+  Future<void> _saveUserDelivery(
+    String userId,
+    String publicHead,
+    Map<String, Object?> receipt,
   ) async {
     final body = receipt['body'] as Map;
     final source = (body['source'] as List)[0] as String;
     final recipient = (body['recipient'] as List)[0] as String;
-    final binding = _joinDigest({
-      'source': body['source'],
-      'recipient': body['recipient'],
-    });
-    final existing =
-        await (db.select(db.companyUserDeliveries)..where(
-              (t) =>
-                  t.companyId.equals(
-                    installation._record!.companyTrust!.companyId.value,
-                  ) &
-                  t.userId.equals(state.userId) &
-                  t.publicHead.equals(state.publicHead) &
-                  t.bindingCommitment.equals(binding),
-            ))
-            .getSingleOrNull();
+    final binding = _deliveryBinding(body);
+    final existing = await _readUserDelivery(userId, publicHead, binding);
     final bytes = _securityCanonical(receipt);
     if (existing != null) {
-      if (existing.receiptBytes != bytes) {
+      if (existing.receiptBytes != bytes ||
+          existing.sourceDeviceId != source ||
+          existing.peerDeviceId != recipient) {
         throw const CompanyBootstrapRefusal('User delivery receipt collision');
       }
       return;
@@ -609,8 +623,8 @@ extension CompanyUserPinTransfer on CompanyEnrollment {
         .insert(
           CompanyUserDeliveriesCompanion.insert(
             companyId: installation._record!.companyTrust!.companyId.value,
-            userId: state.userId,
-            publicHead: state.publicHead,
+            userId: userId,
+            publicHead: publicHead,
             sourceDeviceId: source,
             peerDeviceId: recipient,
             bindingCommitment: binding,
