@@ -91,6 +91,9 @@ void main() {
             }
             final run = await (fromA ? pair.a : pair.b).syncNow();
             expect(run.complete, isTrue, reason: safeNameFailure(pair));
+            // A deletion conflict is review history, never a live summary.
+            expect(await ac.listJobSummaries(session: f.owner), isEmpty);
+            expect(await bc.listJobSummaries(session: pair.ownerB), isEmpty);
             for (final v in [
               (await ac.listJobViews(ownerSession: f.owner)).single,
               (await bc.listJobViews(ownerSession: pair.ownerB)).single,

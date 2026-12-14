@@ -380,17 +380,8 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
       await availability.requireCurrent();
       return;
     }
-    final scope = owner.identity;
-    final session = await enrollment.issueCreateJobAssertion(
-      CreateJob(
-        companyId: scope.companyId,
-        shopId: scope.shopId,
-        jobId: const Uuid().v4(),
-        requestId: const Uuid().v4(),
-        name: 'Sync permission check',
-      ),
-    );
-    session.validateLiveOwner(owner);
+    // Without a live peer permit the caller is requesting raw local history.
+    await requireJobRead(owner, CompanyJobRead.history);
   }
 
   Future<void> verifyIncomingRecord(CompanyJob row) async {

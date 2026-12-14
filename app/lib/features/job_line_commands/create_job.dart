@@ -538,15 +538,22 @@ Future<void> validateCreateJobCommit(
   }
 }
 
+enum CompanyJobRead { summary, history }
+
+/// Only the live list fields. No raw Job row, graph, or operation history.
+typedef CompanyJobSummary = ({String id, String displayName});
+
 class CompanyJobCommands {
   CompanyJobCommands({
     required this.enrollment,
     this.beforeCommit,
     this.afterCommit,
+    this.beforeReadReturn,
   });
   final CompanyEnrollment enrollment;
   final Future<void> Function()? beforeCommit;
   final Future<void> Function()? afterCommit;
+  final Future<void> Function()? beforeReadReturn;
   AppDatabase get _db => enrollment.db;
   InstallationSecurity get _installation => enrollment.installation;
 
@@ -740,54 +747,68 @@ class CompanyJobCommands {
     });
   }
 
-  Future<List<Job>> listJobs({required CompanySession ownerSession}) async {
+  Future<void> requireJobRead(
+    CompanySession session,
+    CompanyJobRead read,
+  ) async {
+    if (read == CompanyJobRead.history && session is! OwnerSession) {
+      throw const JobLineRefusal('Job history requires Owner access');
+    }
+    await enrollment.requireJobReader(session);
+  }
+
+  Future<T> _readJobs<T>(
+    CompanySession ownerSession,
+    CompanyJobRead read,
+    Future<T> Function() load,
+  ) async {
     if (_db.hasCallerTransaction) {
       throw const JobLineRefusal('list must own its read transaction');
     }
     return ownerSession.runLocalCommand(() async {
-      final scope = ownerSession.identity;
-      final probe = CreateJob(
-        companyId: scope.companyId,
-        shopId: scope.shopId,
-        jobId: const Uuid().v4(),
-        requestId: const Uuid().v4(),
-        name: 'Permission check',
-      );
-      final verified = await enrollment.issueCreateJobAssertion(probe);
-      verified.validateLiveOwner(ownerSession);
-      final jobs = await _db.transaction(() async {
-        final rows =
-            await (_db.select(_db.companyJobs)
-                  ..where(
-                    (t) =>
-                        t.companyId.equals(scope.companyId) &
-                        t.shopId.equals(scope.shopId),
-                  )
-                  ..orderBy([(t) => OrderingTerm.asc(t.jobId)])
-                  ..limit(kCompanyJobListLimit + 1))
-                .get();
-        if (rows.length > kCompanyJobListLimit) {
-          throw const JobLineRefusal('company job list capacity reached');
-        }
-        final result = <Job>[];
-        for (final row in rows) {
-          if (row.outgoing) {
-            await _verifyRecord(row);
-          } else {
-            await verifyIncomingRecord(row);
-          }
-          result.add(
-            await (_db.select(
-              _db.jobs,
-            )..where((t) => t.id.equals(row.jobId))).getSingle(),
-          );
-        }
-        return result;
-      });
-      final fresh = await enrollment.issueCreateJobAssertion(probe);
-      fresh.validateLiveOwner(ownerSession);
-      return jobs;
+      await requireJobRead(ownerSession, read);
+      final result = await _db.transaction(load);
+      await beforeReadReturn?.call();
+      await requireJobRead(ownerSession, read);
+      return result;
     });
+  }
+
+  Future<List<Job>> listJobs({required CompanySession ownerSession}) =>
+      _readJobs(
+        ownerSession,
+        CompanyJobRead.history,
+        () => _verifiedJobs(ownerSession.identity),
+      );
+
+  Future<List<Job>> _verifiedJobs(CompanyIdentity scope) async {
+    final rows =
+        await (_db.select(_db.companyJobs)
+              ..where(
+                (t) =>
+                    t.companyId.equals(scope.companyId) &
+                    t.shopId.equals(scope.shopId),
+              )
+              ..orderBy([(t) => OrderingTerm.asc(t.jobId)])
+              ..limit(kCompanyJobListLimit + 1))
+            .get();
+    if (rows.length > kCompanyJobListLimit) {
+      throw const JobLineRefusal('company job list capacity reached');
+    }
+    final result = <Job>[];
+    for (final row in rows) {
+      if (row.outgoing) {
+        await _verifyRecord(row);
+      } else {
+        await verifyIncomingRecord(row);
+      }
+      result.add(
+        await (_db.select(
+          _db.jobs,
+        )..where((t) => t.id.equals(row.jobId))).getSingle(),
+      );
+    }
+    return result;
   }
 
   Future<JobLineCommandReceipt> _verifyRetry(
