@@ -1159,7 +1159,7 @@ void main() {
       },
     );
   }
-  test('selected user verifies another current author original Job', () async {
+  test('selected user sees another author summary but not the raw operation', () async {
     final f = await JoinFixture.create(allowOwnerAdditions: true);
     final first = await f.aEnrollment.createRestrictedUser(
       owner: f.owner,
@@ -1180,7 +1180,9 @@ void main() {
       expectedCredentialVersion: 1,
       pin: '6789',
     );
-    final author = await f.aEnrollment.signInUser(second.userId, '6789');
+    // Keep the independent Owner session for the raw attribution check.
+    final client = CompanyEnrollment(installation: f.a, db: f.aDb);
+    final author = await client.signInUser(second.userId, '6789');
     final command = CreateJob(
       companyId: author.identity.companyId,
       shopId: author.identity.shopId,
@@ -1188,15 +1190,24 @@ void main() {
       requestId: const Uuid().v4(),
       name: 'Other author',
     );
-    final commands = CompanyJobCommands(enrollment: f.aEnrollment);
+    final commands = CompanyJobCommands(enrollment: client);
     await commands.createJob(command, ownerSession: author);
-    final selected = await f.aEnrollment.signInUser(first.userId, '0123');
-    final verified = await commands.verifySyncRecord(command.jobId, selected);
+    final selected = await client.signInUser(first.userId, '0123');
+    expect(
+      await commands.listJobSummaries(session: selected),
+      contains((id: command.jobId, displayName: command.name)),
+    );
+    await expectLater(
+      commands.verifySyncRecord(command.jobId, selected),
+      throwsA(isA<JobLineRefusal>()),
+    );
+    final verified = await CompanyJobCommands(enrollment: f.aEnrollment)
+        .verifySyncRecord(command.jobId, f.owner);
     expect(
       (jsonDecode(verified.operationBytes)['body'] as Map)['user'],
       second.userId,
     );
-    expect(f.aEnrollment.currentCompanySession, same(selected));
+    expect(client.currentCompanySession, same(selected));
   });
 
   test(

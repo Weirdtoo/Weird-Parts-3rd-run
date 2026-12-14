@@ -27,6 +27,7 @@ import '../nearby/nearby_controller.dart'
 import '../job_line_commands/job_line_commands.dart'
     show
         JobLineCommand,
+        JobLineRefusal,
         JobLineAuthorization,
         VerifiedCompanyOperation,
         VerifiedCompanyReceiptAdmission,

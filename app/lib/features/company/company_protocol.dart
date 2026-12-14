@@ -614,6 +614,71 @@ final class CompanyEnrollment {
     ).verify(command, proof);
   }
 
+  /// Revalidate the selected human and the local device independently of
+  /// signing a write or authorizing a peer transport.
+  Future<void> requireJobReader(CompanySession session) async {
+    if (!identical(session, currentCompanySession)) {
+      throw const CompanyBootstrapRefusal('Current company sign-in required');
+    }
+    final custody = await _readCustody();
+    if (custody == null) {
+      throw const CompanyBootstrapRefusal('Company is unavailable');
+    }
+    await _checkBinding(custody, requireActive: true);
+    final membership = await resolveCompanyMembership(
+      db: db,
+      installation: installation,
+    );
+    final device = membership.device;
+    final trust = installation._record!.companyTrust!;
+    final floors = installation.knownSecurityFloors;
+    var user = membership.user;
+    if (session is RestrictedUserSession) {
+      try {
+        final selected = await _resolveActiveUserAuthority(
+          db,
+          installation,
+          trust,
+          floors,
+          session._certificate,
+          expectedCommitment: session._accountCommitment,
+        );
+        user = selected.user;
+      } on CompanyBootstrapRefusal {
+        session._clear();
+        rethrow;
+      }
+    }
+    // Existing signed grants predate separate read actions. Keep the
+    // installation and account eligibility floor for the Jobs feature.
+    bool coversShop(Map<String, Object?> actor) =>
+        (actor['shops'] as List).contains(custody.shop) &&
+        (actor['capabilities'] as List).contains('createJob');
+    if (trust.companyId.value != custody.company ||
+        device['id'] != custody.device ||
+        device['grant'] != custody.grant ||
+        device['installation'] != custody.installation ||
+        device['generation'] != custody.generation ||
+        device['key'] != base64Encode(installation.identity!.publicKey) ||
+        membership.user['id'] != custody.user) {
+      throw const CompanyBootstrapRefusal('Company Job scope is unavailable');
+    }
+    if (!coversShop(device) || !coversShop(user)) {
+      throw const JobLineRefusal('Job access requires explicit capability');
+    }
+    _memberFloors(user, device, trust, floors);
+    session.validateAuthority(trust, floors);
+    session.validateCommand(
+      company: custody.company,
+      shop: custody.shop,
+      user: user['id'] as String,
+      device: custody.device,
+      installation: custody.installation,
+      generation: custody.generation,
+      session: session.sessionId,
+    );
+  }
+
   Future<VerifiedCreateJobSession> issueCreateJobAssertion(
     CreateJob command,
   ) async {
