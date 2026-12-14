@@ -165,18 +165,8 @@ void main() {
     expect(await db.select(db.companyJobs).get(), hasLength(1));
   });
 
-  test('committed lost reply survives reopen and new live session retries original receipt', () async {
-    final action = command();
-    await expectLater(
-      CompanyJobCommands(
-        enrollment: enrollment,
-        afterCommit: () async => throw StateError('reply lost'),
-      ).createJob(action, ownerSession: owner),
-      throwsA(isA<StateError>()),
-    );
-    final before = (await db.select(db.companyJobs).get()).single;
+  Future<void> verifyColdRetry(CreateJob action, CompanyJob before) async {
     final oldSessionId = owner.sessionId;
-    await enrollment.signOut();
     await db.close();
     db = AppDatabase.forTesting(
       NativeDatabase(File('${root.path}/shop.sqlite')),
@@ -201,6 +191,53 @@ void main() {
     );
     expect((await db.select(db.companyJobs).get()).single, before);
     expect(await db.select(db.jobs).get(), hasLength(1));
+  }
+
+  test('committed lost reply survives reopen and new live session retries original receipt', () async {
+    final action = command();
+    await expectLater(
+      CompanyJobCommands(
+        enrollment: enrollment,
+        afterCommit: () async => throw StateError('reply lost'),
+      ).createJob(action, ownerSession: owner),
+      throwsA(isA<StateError>()),
+    );
+    final before = (await db.select(db.companyJobs).get()).single;
+    await enrollment.signOut();
+    await verifyColdRetry(action, before);
+  });
+
+  test('sign-out after Create Job commit withholds the receipt without losing the Job', () async {
+    final action = command();
+    Future<void>? signingOut;
+    final commands = CompanyJobCommands(
+      enrollment: enrollment,
+      afterCommit: () async {
+        // Sign-out invalidates immediately, but drains this command before returning.
+        signingOut = enrollment.signOut();
+        expect(owner.isValid, isFalse);
+      },
+    );
+    try {
+      await expectLater(
+        commands.createJob(action, ownerSession: owner),
+        throwsA(isA<StateError>()),
+      );
+    } finally {
+      await signingOut;
+    }
+    expect(signingOut, isNotNull);
+    expect(enrollment.currentCompanySession, isNull);
+    final saved = (await db.select(db.companyJobs).get()).single;
+    expect(saved.jobId, action.jobId);
+    expect(saved.outgoing, isTrue);
+    expect(jsonDecode(saved.auditBytes)['originalUser'], identity.userId);
+    await JobLineCommandReceipt.verifyAdmissionSeal(
+      saved.receiptBytes,
+      installation.identity!,
+      installation.receivingStoreGeneration!.value,
+    );
+    await verifyColdRetry(action, saved);
   });
 
   for (final boundary in ['lost reply', 'completion clear CAS failure']) {

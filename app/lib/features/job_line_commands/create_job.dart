@@ -732,6 +732,10 @@ class CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
+      // A committed Job survives sign-out or disablement. Release its receipt
+      // only to the still-authorized session that submitted this command.
+      await ownerSession.requireCurrentAccount();
+      session.validateLiveOwner(ownerSession);
       return result;
     });
   }
