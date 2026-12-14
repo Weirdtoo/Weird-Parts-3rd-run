@@ -73,12 +73,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('wired_parts/installation_security');
 
-  test('only the designated ordinary run adds a Windows receiver', () {
-    const run = 'g2-users-20261109-peer-member-win';
+  const retainedReceiver = 'g2-users-20261109-peer-member-win';
+  const relayReceiver = 'g2-users-20261212-g3-197-win';
+
+  test('only designated ordinary runs admit a Windows receiver', () {
     bool allows(
       String operatingSystem,
       String roleName, {
-      String validationRun = run,
+      String validationRun = retainedReceiver,
       bool disabledApiProbe = false,
       bool networkDiagnostic = false,
     }) => companyUserValidationHostAllowed(
@@ -89,19 +91,103 @@ void main() {
       networkDiagnostic: networkDiagnostic,
     );
 
-    expect(allows('windows', 'receiver'), isTrue);
-    expect(
-      allows('windows', 'receiver', validationRun: 'g2-users-20261109-other'),
-      isFalse,
-    );
-    expect(allows('windows', 'receiver', disabledApiProbe: true), isFalse);
-    expect(allows('windows', 'receiver', networkDiagnostic: true), isFalse);
+    for (final run in [retainedReceiver, relayReceiver]) {
+      expect(allows('windows', 'receiver', validationRun: run), isTrue);
+      for (final (probe, diagnostic) in [
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        expect(
+          allows(
+            'windows',
+            'receiver',
+            validationRun: run,
+            disabledApiProbe: probe,
+            networkDiagnostic: diagnostic,
+          ),
+          isFalse,
+        );
+      }
+    }
+    for (final other in [
+      'g2-users-20261109-other',
+      '${relayReceiver}x',
+      'g2-users-20261212-g3-197-mac',
+    ]) {
+      expect(allows('windows', 'receiver', validationRun: other), isFalse);
+    }
     expect(allows('windows', 'sender', validationRun: 'existing'), isTrue);
     expect(allows('macos', 'receiver', validationRun: 'existing'), isTrue);
     expect(allows('macos', 'sender'), isFalse);
     expect(allows('linux', 'receiver'), isFalse);
     expect(allows('windows', 'owner'), isFalse);
   });
+
+  test(
+    'the relay receiver never shares the retained test installation',
+    () async {
+      final temporary = Directory.systemTemp.createTempSync('relay-isolation-');
+      addTearDown(() {
+        expect(
+          temporary.resolveSymbolicLinksSync(),
+          startsWith(Directory.systemTemp.resolveSymbolicLinksSync()),
+        );
+        temporary.deleteSync(recursive: true);
+      });
+      final roots = <String>{};
+      final namespaces = <String>{};
+      for (final run in [retainedReceiver, relayReceiver]) {
+        final workspace = ValidationWorkspace.open(
+          run: run,
+          role: ValidationRole.receiver,
+          temporaryDirectory: temporary,
+        );
+        try {
+          expect(workspace.initialized, isFalse);
+          expect(roots.add(workspace.root.path), isTrue);
+          final base = validationInstallationNamespace(
+            run: run,
+            roleName: 'receiver',
+          );
+          expect(base, startsWith('synthetic.lan.receiver.'));
+          for (final value in [
+            base,
+            companyCustodyNamespace(base),
+            for (var i = 1; i <= kCompanyUserCapacity; i++)
+              companyUserNamespace(base, slot: i),
+          ]) {
+            expect(namespaces.add(value), isTrue);
+          }
+          final file = File(
+            p.join(workspace.support.path, 'wired_parts.sqlite'),
+          );
+          final db = AppDatabase.forTesting(NativeDatabase(file));
+          try {
+            expect(await db.select(db.deviceProfiles).get(), isEmpty);
+          } finally {
+            await db.close();
+          }
+          workspace.markInitialized();
+        } finally {
+          workspace.close();
+        }
+      }
+      final reopened = ValidationWorkspace.open(
+        run: relayReceiver,
+        role: ValidationRole.receiver,
+        temporaryDirectory: temporary,
+        requireExisting: true,
+      );
+      try {
+        expect(reopened.initialized, isTrue);
+        expect(reopened.root.path, roots.last);
+        reopened.requireOwnedReceipts();
+      } finally {
+        reopened.close();
+      }
+    },
+  );
 
   ValidationWorkspace owned() {
     final temporary = Directory.systemTemp.createTempSync(

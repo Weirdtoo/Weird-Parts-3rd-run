@@ -412,15 +412,21 @@ extension CompanyUserDisable on CompanyEnrollment {
       return _prepareUserPinPolicy(peer, target);
     }
     if (account == null || !account.isDisabled) return null;
-    await _checkUserAccount(account, requireActive: false);
-    var disable = account.disable!;
-    if (disable.target != null && disable.target![0] == 1) return null;
-    final outgoing = <Object?>[0, ...target._binding];
-    if (disable.target != null &&
-        _securityCanonical(disable.target) != _securityCanonical(outgoing)) {
-      throw const CompanyBootstrapRefusal('Disable recipient changed');
+    final user = await _checkUserAccount(account, requireActive: false);
+    final local = await _lifecycleLocalBinding();
+    // The issuer already owns this decision. A matching initial checkpoint
+    // alone says nothing about whether another member has learned it.
+    if (peer.deviceId == user._body['device']) return null;
+    final checkpoint = target._checkpoint;
+    if (checkpoint != null &&
+        (checkpoint[1] != 1 || checkpoint[2] != user.commitment)) {
+      throw const CompanyBootstrapRefusal('Disable recipient history differs');
     }
-    if (disable.target == null) {
+    var disable = account.disable!;
+    final outgoing = <Object?>[0, ...target._binding];
+    // Only the original issuer may occupy the singleton outgoing slot.
+    // Other hops retain their own generation-scoped delivery evidence.
+    if (disable.target == null && local.first == user._body['device']) {
       account = await _writeUserAccount(
         account.change({
           'd': [...disable.identity, outgoing, null],
@@ -435,14 +441,14 @@ extension CompanyUserDisable on CompanyEnrollment {
       'v': 1,
       'certificate': account.certificate,
       'disable': disable.identity,
-      'source': await _lifecycleLocalBinding(),
+      'source': local,
       'recipient': target._binding,
     };
     await _requireUserSyncPeer(peer);
     final latest = await _readUserAccount(userId: target.userId);
     if (latest?.identityCommitment != account.identityCommitment ||
         _securityCanonical(latest?.disable?.target) !=
-            _securityCanonical(outgoing)) {
+            _securityCanonical(disable.target)) {
       throw const CompanyBootstrapRefusal('User lifecycle changed');
     }
     await _checkUserAccount(latest!, requireActive: false);
@@ -451,21 +457,99 @@ extension CompanyUserDisable on CompanyEnrollment {
   }
 
   Future<Map<String, Object?>> _disableReceiptBody(_UserAccount account) async {
-    final user = await _checkUserAccount(account, requireActive: false);
-    final disable = account.disable!;
-    final target = disable.target;
+    final target = account.disable!.target;
     if (target == null) {
       throw const CompanyBootstrapRefusal('Disable has no target');
     }
     final local = await _lifecycleLocalBinding();
+    final remote = target.skip(1).toList();
+    return _boundDisableReceipt(
+      account,
+      target[0] == 0 ? local : remote,
+      target[0] == 0 ? remote : local,
+    );
+  }
+
+  Future<Map<String, Object?>> _boundDisableReceipt(
+    _UserAccount account,
+    List<Object?> source,
+    List<Object?> recipient,
+  ) async {
+    final user = await _checkUserAccount(account, requireActive: false);
+    final disable = account.disable!;
     return {
       'v': 1,
       'kind': 'company.user.disable.receipt@1',
       'decision': _joinDigest(_userDisableBody(user, disable.request)),
       'request': disable.request,
-      'source': target[0] == 0 ? local : target.skip(1).toList(),
-      'recipient': target[0] == 0 ? target.skip(1).toList() : local,
+      'source': source,
+      'recipient': recipient,
     };
+  }
+
+  String _disableDeliveryHead(Map<dynamic, dynamic> body) => _joinDigest({
+    'kind': 'company.user.disable@1',
+    'decision': body['decision'],
+  });
+
+  // Run before applying an incoming terminal policy. A fresh recipient
+  // never echoes the decision. Two existing carriers can each owe the
+  // other an ACK, for example after the selected session was retired.
+  Future<bool> _needsDisableReply(
+    VerifiedPeerMembership peer,
+    VerifiedUserLifecycleTarget target,
+  ) async {
+    await _requireUserSyncPeer(peer);
+    final account = await _readUserAccount(userId: target.userId);
+    if (account == null || account.disable == null) return false;
+    final expected = await _boundDisableReceipt(
+      account,
+      await _lifecycleLocalBinding(),
+      target._binding,
+    );
+    final row = await _readUserDelivery(
+      target.userId,
+      _disableDeliveryHead(expected),
+      _deliveryBinding(expected),
+    );
+    if (row == null) return true;
+    final receipt = _joinObject(_decodeUserJson(row.receiptBytes), {
+      'body',
+      'signature',
+    });
+    if (row.sourceDeviceId != (expected['source'] as List).first ||
+        row.peerDeviceId != peer.deviceId ||
+        _securityCanonical(receipt) != row.receiptBytes ||
+        _securityCanonical(receipt['body']) != _securityCanonical(expected)) {
+      throw const CompanyBootstrapRefusal('Stored disable receipt differs');
+    }
+    await _joinVerify(
+      expected,
+      receipt['signature'],
+      peer._held.peer._membership.device['key'],
+      _userDisableReceiptDomain,
+    );
+    await _requireUserSyncPeer(peer);
+    return false;
+  }
+
+  Future<void> _saveDisableDelivery(
+    VerifiedPeerMembership peer,
+    String userId,
+    Map<String, Object?> receipt,
+  ) async {
+    final head = _disableDeliveryHead(receipt['body'] as Map);
+    await _requireUserSyncPeer(peer);
+    await db.transaction(() async {
+      await _saveUserDelivery(userId, head, receipt);
+      peer._held.permit.requireLive();
+      peer._held.owner.validateAuthority(
+        installation._record!.companyTrust!,
+        installation.knownSecurityFloors,
+      );
+      peer._held.channel._requireLive();
+    });
+    await _requireUserSyncPeer(peer);
   }
 
   Future<Map<String, Object?>?> acceptUserDisablePolicy(
@@ -475,6 +559,11 @@ extension CompanyUserDisable on CompanyEnrollment {
   ) async {
     await requireCompanyJoinSchema(db);
     if (policy == null) return null;
+    if (db.hasCallerTransaction) {
+      throw const CompanyBootstrapRefusal(
+        'User policy requires its own transaction',
+      );
+    }
     if (policy['kind'] == 'company.user.state.policy@1') {
       return _acceptUserPinPolicy(policy, peer, source);
     }
@@ -526,17 +615,56 @@ extension CompanyUserDisable on CompanyEnrollment {
       revision: account.revision,
       slot: account.slot,
     );
-    await _checkUserAccount(account, requireActive: false);
+    final user = await _checkUserAccount(account, requireActive: false);
+    final local = await _lifecycleLocalBinding();
+    final issuer = user._body['device'];
+    final fromIssuer = peer.deviceId == issuer;
+    final checkpoint = source._checkpoint;
+    if (local.first == issuer ||
+        checkpoint == null ||
+        checkpoint[1] != 1 ||
+        checkpoint[2] != user.commitment) {
+      throw const CompanyBootstrapRefusal('Disable origin or history differs');
+    }
     _preflightUserCapacity(account);
     if (existing != null) {
       await _checkUserAccount(existing, requireActive: false);
-      if (existing.certificate != account.certificate ||
+      if (existing.isCurrentState ||
+          existing.certificate != account.certificate ||
           (existing.isDisabled &&
-              (existing.identityCommitment != account.identityCommitment ||
-                  _securityCanonical(existing.disable!.target) !=
-                      _securityCanonical(target)))) {
+              existing.identityCommitment != account.identityCommitment)) {
         throw const CompanyBootstrapRefusal('Conflicting terminal user policy');
       }
+    }
+    if (!fromIssuer ||
+        (existing?.disable?.target != null &&
+            _securityCanonical(existing!.disable!.target) !=
+                _securityCanonical(target))) {
+      // Keep the original issuer receipt intact. On a first relayed arrival
+      // commit the terminal proof without attributing direct issuer delivery.
+      if (existing?.isDisabled != true) {
+        await _writeUserAccount(
+          account.change({
+            'd': [...identity, null, null],
+          }),
+          requireCurrent: () => _requireUserSyncPeer(peer),
+        );
+      }
+      await _requireUserSyncPeer(peer);
+      final saved = await _readUserAccount(userId: source.userId);
+      if (saved == null ||
+          saved.identityCommitment != account.identityCommitment) {
+        throw const CompanyBootstrapRefusal(
+          'Terminal decision was not retained',
+        );
+      }
+      final receipt = await _signJoin(
+        installation,
+        await _boundDisableReceipt(saved, source._binding, local),
+        _userDisableReceiptDomain,
+      );
+      await _saveDisableDelivery(peer, source.userId, receipt);
+      return receipt;
     }
     final receipt = await _signJoin(
       installation,
@@ -588,27 +716,53 @@ extension CompanyUserDisable on CompanyEnrollment {
     Map<String, Object?>? signed,
     VerifiedPeerMembership peer, {
     required String userId,
+    VerifiedUserLifecycleTarget? target,
   }) async {
-    await requireCompanyJoinSchema(db);
-    if (signed == null) return;
-    if ((signed['body'] as Map?)?['kind'] == 'company.user.state.receipt@1') {
-      return _acceptUserPinReceipt(signed, peer, userId: userId);
+    if (signed == null || db.hasCallerTransaction) {
+      throw const CompanyBootstrapRefusal('Expected a durable user receipt');
     }
     final snapshot = _joinObject(_decodeUserJson(_securityCanonical(signed)), {
       'body',
       'signature',
     });
+    final body = snapshot['body'];
+    if (body is! Map ||
+        (target != null &&
+            (!identical(target._peer, peer) ||
+                target.userId != userId ||
+                _securityCanonical(body['recipient']) !=
+                    _securityCanonical(target._binding)))) {
+      throw const CompanyBootstrapRefusal('User receipt target differs');
+    }
+    await requireCompanyJoinSchema(db);
+    if (body['kind'] == 'company.user.state.receipt@1') {
+      return _acceptUserPinReceipt(snapshot, peer, userId: userId);
+    }
     await _requireUserSyncPeer(peer);
     final account = await _readUserAccount(userId: userId);
-    if (account == null ||
-        account.isCurrentState ||
-        !account.isDisabled ||
-        account.disable!.target?[0] != 0) {
+    if (account == null || account.isCurrentState || !account.isDisabled) {
       throw const CompanyBootstrapRefusal('Disable delivery is not pending');
     }
-    final expected = await _disableReceiptBody(account);
-    if (_securityCanonical(snapshot['body']) != _securityCanonical(expected) ||
-        account.disable!.target![1] != peer.deviceId) {
+    final original = account.disable!.target;
+    final direct =
+        original?[0] == 0 &&
+        original?[1] == peer.deviceId &&
+        (target == null ||
+            _securityCanonical(original!.skip(1).toList()) ==
+                _securityCanonical(target._binding));
+    if (!direct && target == null) {
+      throw const CompanyBootstrapRefusal(
+        'Missing verified disable destination',
+      );
+    }
+    final expected = direct
+        ? await _disableReceiptBody(account)
+        : await _boundDisableReceipt(
+            account,
+            await _lifecycleLocalBinding(),
+            target!._binding,
+          );
+    if (_securityCanonical(snapshot['body']) != _securityCanonical(expected)) {
       throw const CompanyBootstrapRefusal('Disable receipt binding differs');
     }
     await _joinVerify(
@@ -626,6 +780,10 @@ extension CompanyUserDisable on CompanyEnrollment {
     }
     await _checkUserAccount(latest!, requireActive: false);
     await _requireUserSyncPeer(peer);
+    if (!direct) {
+      await _saveDisableDelivery(peer, userId, snapshot);
+      return;
+    }
     if (latest.disable!.receipt != snapshot['signature']) {
       await _writeUserAccount(
         latest.change({
