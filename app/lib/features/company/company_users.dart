@@ -1945,6 +1945,7 @@ extension CompanyUsers on CompanyEnrollment {
       throw const CompanyBootstrapRefusal('User sign-in was cancelled');
     }
     final current = (await _readCustody())!;
+    final savedAt = await _readAuthorityTime(db, current);
     final selected = await _readUserAccount(userId: userId);
     if (selected == null ||
         selected.isDisabled ||
@@ -1974,6 +1975,12 @@ extension CompanyUsers on CompanyEnrollment {
         'floors': installation.knownSecurityFloors,
       }),
       installation._membershipCommitment!,
+      (
+        version: trust.authorityVersion,
+        savedAt: current.factsCommitment == trust.factsCommitment
+            ? savedAt
+            : null,
+      ),
       account.identityCommitment,
       account.certificate,
     );

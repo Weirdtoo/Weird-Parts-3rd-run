@@ -599,6 +599,8 @@ void main() {
       await tester.pump();
     }
     expect(find.textContaining('Company ID:'), findsOneWidget);
+    expect(find.text('Company authority version 2'), findsOneWidget);
+    expect(find.textContaining('Saved on this device'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.byKey(const Key('company-signout')),
       200,
@@ -857,6 +859,9 @@ void main() {
       );
       expect(find.text('Jobsite Crew'), findsOneWidget);
       expect(find.textContaining('Company ID:'), findsOneWidget);
+      expect(find.text('Company authority version 1'), findsOneWidget);
+      expect(find.textContaining('Saved on this device'), findsOneWidget);
+      expect(find.textContaining('revoked access'), findsOneWidget);
       await sendJoinLifecycle(tester, AppLifecycleState.hidden);
       await tester.pump();
       await sendJoinLifecycle(tester, AppLifecycleState.resumed);
@@ -875,8 +880,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Company locked'), findsOneWidget);
       expect(find.textContaining('Company ID:'), findsNothing);
+      expect(find.byKey(const Key('company-offline-authority')), findsNothing);
       expect(find.text('Parts'), findsNothing);
       expect(find.text('Jobs'), findsNothing);
+      // A company activated before local observation times were recorded.
+      await tester.runAsync(() async {
+        final original = (await db.select(db.appSettings).get()).singleWhere(
+          (row) => row.key.startsWith('local_company_authority_saved_v1.'),
+        );
+        await (db.delete(
+          db.appSettings,
+        )..where((row) => row.key.equals(original.key))).go();
+      });
       await tester.enterText(
         find.byKey(const Key('company-signin-pin')),
         '9999',
@@ -898,6 +913,12 @@ void main() {
       await waitFor(() => find.text('Jobsite Crew').evaluate().isNotEmpty);
       await tester.pumpAndSettle();
       expect(find.text('Jobsite Crew'), findsOneWidget);
+      expect(find.text('Company authority version 1'), findsOneWidget);
+      expect(
+        find.text('Save time unavailable on this device.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('revoked access'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
