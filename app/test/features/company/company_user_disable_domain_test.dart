@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -375,7 +376,7 @@ void main() {
     );
     expect(await f.bDb.select(f.bDb.companyJobNames).get(), isEmpty);
   }, timeout: const Timeout(Duration(minutes: 3)));
-  test('a signed disable arriving at held local commit rolls back every Job effect', () async {
+  Future<void> verifySignedDisable({required bool afterCommit}) async {
     final f = await JoinFixture.create(allowOwnerAdditions: true);
     final created = await f.aEnrollment.createRestrictedUser(
       owner: f.owner,
@@ -396,49 +397,193 @@ void main() {
               ),
             ) as Map)['d']
             as List;
-    final selected = await f.bEnrollment.signInUser(created.userId, '0123');
+    Future<CompanySession> signInSubject() =>
+        f.bEnrollment.signInUser(created.userId, '0123');
+    final selected = await signInSubject();
     final before = await sqlSnapshot(f.bDb);
     final command = CreateJob(
       companyId: selected.identity.companyId,
       shopId: selected.identity.shopId,
       jobId: const Uuid().v4(),
       requestId: const Uuid().v4(),
-      name: 'Must roll back',
+      name: afterCommit ? 'Committed before disable' : 'Must roll back',
     );
+    String? committedReceipt;
+    Future<void> deliverDisable() async {
+      if (afterCommit) {
+        committedReceipt =
+            (await f.bDb.select(f.bDb.companyJobs).get()).single.receiptBytes;
+      }
+      // Inject the issuer's signed decision at a deterministic storage boundary.
+      final namespace = companyUserNamespace(f.b.namespace);
+      final old = f.bStore.states[namespace]!;
+      final changed =
+          jsonDecode(utf8.decode(old.bytes)) as Map<String, dynamic>;
+      changed['v'] = 2;
+      changed['p'] = null;
+      changed['d'] = [...decision.take(3), null, null];
+      f.bStore.states[namespace] = ProtectedInstallationState(
+        const Uuid().v4(),
+        Uint8List.fromList(utf8.encode(jsonEncode(changed))),
+      );
+    }
+
     final commands = CompanyJobCommands(
       enrollment: f.bEnrollment,
-      beforeCommit: () async {
-        final namespace = companyUserNamespace(f.b.namespace);
-        final old = f.bStore.states[namespace]!;
-        final changed =
-            jsonDecode(utf8.decode(old.bytes)) as Map<String, dynamic>;
-        changed['v'] = 2;
-        changed['p'] = null;
-        changed['d'] = [...decision.take(3), null, null];
-        f.bStore.states[namespace] = ProtectedInstallationState(
-          const Uuid().v4(),
-          Uint8List.fromList(utf8.encode(jsonEncode(changed))),
-        );
-      },
+      beforeCommit: afterCommit ? null : deliverDisable,
+      afterCommit: afterCommit ? deliverDisable : null,
     );
     await expectLater(
       commands.createJob(command, ownerSession: selected),
       throwsA(isA<CompanyBootstrapRefusal>()),
     );
-    expect(await sqlSnapshot(f.bDb), before);
+    if (!afterCommit) {
+      expect(await sqlSnapshot(f.bDb), before);
+    }
+    final held = await sqlSnapshot(f.bDb);
+    expect(selected.isValid, isFalse);
     await expectLater(
       commands.createJob(command, ownerSession: selected),
-      throwsA(anything),
+      throwsA(isA<StateError>()),
     );
-    expect(await sqlSnapshot(f.bDb), before);
+    expect(await sqlSnapshot(f.bDb), held);
     expect(
       (await f.bEnrollment.userLifecycleStatus(userId: created.userId))!
           .disabled,
       isTrue,
     );
+    if (afterCommit) {
+      final saved = (await f.bDb.select(f.bDb.companyJobs).get()).single;
+      expect(saved.receiptBytes, committedReceipt);
+      expect(saved.jobId, command.jobId);
+      expect(saved.outgoing, isTrue);
+      expect(jsonDecode(saved.auditBytes)['originalUser'], created.userId);
+      expect(jsonDecode(saved.operationBytes)['body']['user'], created.userId);
+      await f.reopenB();
+      expect(f.b.readiness, InstallationReadiness.ready);
+      await expectLater(signInSubject(), throwsA(isA<CompanyBootstrapRefusal>()));
+      expect(f.bEnrollment.currentCompanySession, isNull);
+      final reopened = CompanyJobCommands(enrollment: f.bEnrollment);
+      await expectLater(
+        reopened.createJob(command, ownerSession: selected),
+        throwsA(isA<StateError>()),
+      );
+      expect(await sqlSnapshot(f.bDb), held);
+    }
+
     await f.bEnrollment.signIn('1234');
-    await disableJob(f.bEnrollment, 'Owner after held rollback');
-  }, timeout: const Timeout(Duration(minutes: 2)));
+    if (afterCommit) {
+      final jobs = await CompanyJobCommands(
+        enrollment: f.bEnrollment,
+      ).listJobs(ownerSession: f.bEnrollment.currentCompanySession!);
+      expect(jobs.single.id, command.jobId);
+      expect(await sqlSnapshot(f.bDb), held);
+    } else {
+      await disableJob(f.bEnrollment, 'Owner after held rollback');
+    }
+  }
+
+  test(
+    'a signed disable arriving at held local commit rolls back every Job effect',
+    () => verifySignedDisable(afterCommit: false),
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+  test(
+    'a signed disable after Create Job commit withholds the receipt and preserves the authored Job',
+    () => verifySignedDisable(afterCommit: true),
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'Owner disables the author while a committed Create Job reply is pending',
+    () async {
+      final f = await JoinFixture.create(allowOwnerAdditions: true);
+      final user = await f.aEnrollment.createRestrictedUser(
+        owner: f.owner,
+        requestId: const Uuid().v4(),
+        name: 'Casey',
+        pin: '0123',
+      );
+      final selected = await f.aEnrollment.signInUser(user.userId, '0123');
+      // Separate authenticated services share the installation and database.
+      // The Owner command needs its own transaction, after the Job commit.
+      final admin = CompanyEnrollment(installation: f.a, db: f.aDb);
+      final owner = await admin.signIn('1234');
+      final before = (await admin.userLifecycleStatus(userId: user.userId))!;
+      expect(before.disabled, isFalse);
+      final history = await f.aDb.select(f.aDb.companyJobs).get();
+      final action = CreateJob(
+        companyId: selected.identity.companyId,
+        shopId: selected.identity.shopId,
+        jobId: const Uuid().v4(),
+        requestId: const Uuid().v4(),
+        name: 'Committed before Owner action',
+      );
+      final committed = Completer<void>();
+      final resume = Completer<void>();
+      final commands = CompanyJobCommands(
+        enrollment: f.aEnrollment,
+        afterCommit: () {
+          committed.complete();
+          return resume.future;
+        },
+      );
+      final reply = expectLater(
+        commands.createJob(action, ownerSession: selected),
+        throwsA(isA<CompanyBootstrapRefusal>()),
+      );
+      final request = const Uuid().v4();
+      late final Map<String, Object?> committedState;
+      try {
+        await committed.future.timeout(const Duration(seconds: 30));
+        final current = await f.aDb.select(f.aDb.companyJobs).get();
+        expect(current, containsAll(history));
+        expect(current, hasLength(history.length + 1));
+        final saved = current.singleWhere((row) => row.jobId == action.jobId);
+        expect(saved.outgoing, isTrue);
+        expect(jsonDecode(saved.auditBytes)['originalUser'], user.userId);
+        expect(jsonDecode(saved.operationBytes)['body']['user'], user.userId);
+        await JobLineCommandReceipt.verifyAdmissionSeal(
+          saved.receiptBytes,
+          f.a.identity!,
+          f.a.receivingStoreGeneration!.value,
+        );
+        final decision = await admin.disableRestrictedUser(
+          owner: owner,
+          userId: user.userId,
+          requestId: request,
+        );
+        expect(decision.userId, user.userId);
+        expect(decision.requestId, request);
+        expect(decision.proofBytes, isNotEmpty);
+        expect(await admin.isCompanyUserDisabled(user.userId), isTrue);
+        expect(
+          await f.aDb.select(f.aDb.companyJobs).get(),
+          unorderedEquals(current),
+        );
+        committedState = await sqlSnapshot(f.aDb);
+      } finally {
+        resume.complete();
+        await reply;
+      }
+      expect(selected.isValid, isFalse);
+      expect(await sqlSnapshot(f.aDb), committedState);
+      await expectLater(
+        commands.createJob(action, ownerSession: selected),
+        throwsA(isA<StateError>()),
+      );
+      final visible = await CompanyJobCommands(
+        enrollment: admin,
+      ).listJobs(ownerSession: owner);
+      expect(visible.where((job) => job.id == action.jobId), hasLength(1));
+      expect(await sqlSnapshot(f.aDb), committedState);
+      final disabled = (await admin.userLifecycleStatus(userId: user.userId))!;
+      expect(disabled.disabled, isTrue);
+      expect(disabled.attemptsRemaining, before.attemptsRemaining);
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
   test('policy precedes inventory, admitted history survives and unseen work is held while owners sync', () async {
     final f = await JoinFixture.create(allowOwnerAdditions: true);
     final user = await f.aEnrollment.createRestrictedUser(
