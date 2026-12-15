@@ -894,6 +894,11 @@ extension CompanyJobLifecycleCommands on CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
+      await _authorizeJobReceipt(
+        ownerSession,
+        session,
+        CompanyJobAction.manageLifecycle,
+      );
       return JobLifecycleCommandReceipt._(result);
     });
   }
@@ -1088,7 +1093,9 @@ extension CompanyJobLifecycleCommands on CompanyJobCommands {
     return rows;
   }
 
-  Future<List<CompanyJobLifecycle>> _verifiedLifecycles(CompanyIdentity scope) async {
+  Future<List<CompanyJobLifecycle>> _verifiedLifecycles(
+    CompanyIdentity scope,
+  ) async {
     final rows =
         await (_db.select(_db.companyJobLifecycles)
               ..where(

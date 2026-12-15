@@ -250,6 +250,14 @@ void main() {
           name: 'Unavailable',
         );
         final commands = CompanyJobCommands(enrollment: enrollment);
+        expect(await enrollment.jobActions(owner), <CompanyJobAction>{
+          if (withJobs) ...[
+            CompanyJobAction.readSummary,
+            CompanyJobAction.readHistory,
+            CompanyJobAction.create,
+            CompanyJobAction.rename,
+          ],
+        });
         if (withJobs) {
           await commands.createJob(command, ownerSession: owner);
           var view = (await commands.listJobViews(ownerSession: owner)).single;

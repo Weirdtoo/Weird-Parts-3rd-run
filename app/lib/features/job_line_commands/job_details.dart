@@ -885,6 +885,11 @@ extension CompanyJobDetailsCommands on CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
+      await _authorizeJobReceipt(
+        ownerSession,
+        session,
+        CompanyJobAction.editDetails,
+      );
       return JobDetailsCommandReceipt._(result);
     });
   }
@@ -1135,21 +1140,8 @@ extension CompanyJobDetailsCommands on CompanyJobCommands {
   }
 
   Future<bool> canEditJobDetails(CompanySession owner) async {
-    if (owner is! OwnerSession) return false;
-    final scope = owner.identity;
     try {
-      final session = await enrollment.issueJobDetailsAssertion(
-        PatchJobDetails(
-          companyId: scope.companyId,
-          shopId: scope.shopId,
-          jobId: const Uuid().v4(),
-          requestId: const Uuid().v4(),
-          creationDigest: '0' * 64,
-          patch: const JobDetailsPatch(notes: SetField(null)),
-          observedHeads: {JobDetailField.notes: []},
-        ),
-      );
-      session.validateLiveOwner(owner);
+      await enrollment.requireJobAction(owner, CompanyJobAction.editDetails);
       return true;
     } catch (_) {
       return false;

@@ -379,6 +379,51 @@ final class RestrictedUserSession extends CompanySession {
   final String _certificate;
 }
 
+/// A selected person's Job operations. A device transport permit cannot grant these.
+enum CompanyJobAction {
+  readSummary,
+  readHistory,
+  create,
+  rename,
+  editDetails,
+  manageLifecycle,
+}
+
+typedef _JobAccess = ({
+  _CompanyCustody custody,
+  CompanyTrustAnchor trust,
+  ResolvedCompanyMembership membership,
+  Set<CompanyJobAction> actions,
+});
+
+// Facts v2 and existing Join certificates predate separate read scopes. Apply
+// the legacy role policy only after verifying both signed grants. Legacy
+// line-only installations have no Jobs view. Never infer admin rights here.
+Set<CompanyJobAction> _legacyJobActions(
+  CompanySession session,
+  Map<String, Object?> user,
+  Map<String, Object?> device,
+) {
+  final human = (user['capabilities'] as List).cast<String>();
+  final local = (device['capabilities'] as List).cast<String>();
+  bool both(String capability) =>
+      human.contains(capability) && local.contains(capability);
+  final owner = session is OwnerSession;
+  final jobsProfile =
+      local.contains('createJob') &&
+      (owner
+          ? human.contains('enrollDevice') && human.contains('createJob')
+          : human.length == 1 && human.single == 'createJob');
+  return Set.unmodifiable({
+    if (jobsProfile) CompanyJobAction.readSummary,
+    if (jobsProfile && owner) CompanyJobAction.readHistory,
+    if (both('createJob')) CompanyJobAction.create,
+    if (owner && both('renameJob')) CompanyJobAction.rename,
+    if (owner && both('editJobDetails')) CompanyJobAction.editDetails,
+    if (owner && both('manageJobLifecycle')) CompanyJobAction.manageLifecycle,
+  });
+}
+
 final class DeviceSyncPermit {
   DeviceSyncPermit._(
     this._enrollment,
@@ -614,9 +659,27 @@ final class CompanyEnrollment {
     ).verify(command, proof);
   }
 
-  /// Revalidate the selected human and the local device independently of
-  /// signing a write or authorizing a peer transport.
-  Future<void> requireJobReader(CompanySession session) async {
+  /// Display only. Commands re-evaluate authority when used and before disclosure.
+  Future<Set<CompanyJobAction>> jobActions(CompanySession session) async =>
+      (await _resolveJobAccess(session)).actions;
+
+  Future<void> requireJobAction(
+    CompanySession session,
+    CompanyJobAction action,
+  ) async {
+    final access = await _resolveJobAccess(session);
+    _requireJobAction(access, action);
+  }
+
+  void _requireJobAction(_JobAccess access, CompanyJobAction action) {
+    if (!access.actions.contains(action)) {
+      throw const JobLineRefusal(
+        'Job action unavailable. Existing company authority needs an explicit capability upgrade.',
+      );
+    }
+  }
+
+  Future<_JobAccess> _resolveJobAccess(CompanySession session) async {
     if (!identical(session, currentCompanySession)) {
       throw const CompanyBootstrapRefusal('Current company sign-in required');
     }
@@ -649,11 +712,6 @@ final class CompanyEnrollment {
         rethrow;
       }
     }
-    // Existing signed grants predate separate read actions. Keep the
-    // installation and account eligibility floor for the Jobs feature.
-    bool coversShop(Map<String, Object?> actor) =>
-        (actor['shops'] as List).contains(custody.shop) &&
-        (actor['capabilities'] as List).contains('createJob');
     if (trust.companyId.value != custody.company ||
         device['id'] != custody.device ||
         device['grant'] != custody.grant ||
@@ -663,8 +721,9 @@ final class CompanyEnrollment {
         membership.user['id'] != custody.user) {
       throw const CompanyBootstrapRefusal('Company Job scope is unavailable');
     }
-    if (!coversShop(device) || !coversShop(user)) {
-      throw const JobLineRefusal('Job access requires explicit capability');
+    if (!(device['shops'] as List).contains(custody.shop) ||
+        !(user['shops'] as List).contains(custody.shop)) {
+      throw const JobLineRefusal('Company Job shop is unavailable');
     }
     _memberFloors(user, device, trust, floors);
     session.validateAuthority(trust, floors);
@@ -677,69 +736,57 @@ final class CompanyEnrollment {
       generation: custody.generation,
       session: session.sessionId,
     );
+    return (
+      custody: custody,
+      trust: trust,
+      membership: membership,
+      actions: _legacyJobActions(session, user, device),
+    );
   }
 
-  Future<VerifiedCreateJobSession> issueCreateJobAssertion(
-    CreateJob command,
+  Future<_JobAccess> _authorizeJobCommand(
+    CompanySession session,
+    String companyId,
+    String shopId,
   ) async {
-    final session = currentCompanySession;
-    final custody = await _readCustody();
-    if (session == null || custody == null || custody.status != 'active') {
-      throw const CompanyBootstrapRefusal('Administrator sign-in required');
-    }
-    await _checkBinding(custody, requireActive: true);
-    if (session is RestrictedUserSession) {
-      return _issueRestrictedCreateJob(command, session, custody);
-    }
-    if (command.companyId != custody.company ||
-        command.shopId != custody.shop) {
+    if (companyId != session.identity.companyId ||
+        shopId != session.identity.shopId) {
       throw const CompanyBootstrapRefusal('Command is outside this company');
     }
-    final trust = await installation.readCompanyTrust(db);
-    if (trust == null || trust.companyId.value != custody.company) {
-      throw const CompanyBootstrapRefusal('Company trust is unavailable');
-    }
-    session.validateAuthority(trust, installation.knownSecurityFloors);
-    final facts =
-        await (db.select(db.companyAuthorityFacts)..where(
-              (t) =>
-                  t.companyId.equals(custody.company) &
-                  t.commitment.equals(trust.factsCommitment),
-            ))
-            .getSingle();
-    final signed = jsonDecode(facts.signedBytes) as Map<String, dynamic>;
-    final body = signed['body'] as Map<String, dynamic>;
-    if (body['v'] != 2) {
-      throw const CompanyBootstrapRefusal('Production facts version refused');
-    }
-    final membership = await resolveCompanyMembership(
-      db: db,
-      installation: installation,
-    );
-    final device = membership.device;
+    return _resolveJobAccess(session);
+  }
+
+  Future<Uint8List> _ownerJobProof(
+    OwnerSession session,
+    _JobAccess access, {
+    required CompanyJobAction action,
+    required String jobId,
+    required String requestId,
+    required String commitment,
+  }) async {
+    final (:custody, :membership, :trust, actions: _) = access;
+    _requireJobAction(access, action);
+    final domain = switch (action) {
+      CompanyJobAction.create => 'create',
+      CompanyJobAction.rename => 'name',
+      CompanyJobAction.manageLifecycle => 'lifecycle',
+      CompanyJobAction.editDetails => 'details',
+      CompanyJobAction.readSummary || CompanyJobAction.readHistory =>
+        throw const JobLineRefusal('Read actions cannot sign writes'),
+    };
     final user = membership.user;
-    final identity = installation.identity!;
-    session.validateCommand(
-      company: custody.company,
-      shop: custody.shop,
-      user: custody.user,
-      device: custody.device,
-      installation: identity.id.value,
-      generation: identity.generation.value,
-      session: session.sessionId,
-    );
     final assertion = <String, Object?>{
       'v': custody.isMember ? 3 : 2,
       if (custody.isMember) 'membership': membership.proofCommitment,
       'company': custody.company,
       'shop': custody.shop,
-      'job': command.jobId,
-      'request': command.requestId,
-      'command': command.commitment,
+      'job': jobId,
+      'request': requestId,
+      'command': commitment,
       'user': custody.user,
       'device': custody.device,
-      'installation': identity.id.value,
-      'generation': identity.generation.value,
+      'installation': custody.installation,
+      'generation': custody.generation,
       'grant': custody.grant,
       'credential': user['credential'],
       'permission': user['permission'],
@@ -747,20 +794,15 @@ final class CompanyEnrollment {
       'facts': trust.factsCommitment,
       'session': session.sessionId,
     };
-    if (device['grant'] != custody.grant ||
-        device['installation'] != identity.id.value ||
-        device['generation'] != identity.generation.value) {
-      throw const CompanyBootstrapRefusal('Installation grant differs');
-    }
     final canonical = _securityCanonical(assertion);
     final pair = await Ed25519().newKeyPairFromSeed(installation._record!.seed);
     final signature = await Ed25519().sign(
       utf8.encode(
-        '${custody.isMember ? 'wiredpart.job.create.authorization@2:' : 'wiredpart.job.create.authorization@1:'}$canonical',
+        'wiredpart.job.$domain.authorization@${custody.isMember ? 2 : 1}:$canonical',
       ),
       keyPair: pair,
     );
-    final proof = Uint8List.fromList(
+    return Uint8List.fromList(
       utf8.encode(
         _securityCanonical({
           'body': assertion,
@@ -768,6 +810,32 @@ final class CompanyEnrollment {
           if (custody.isMember) 'membership': membership.certificateBytes,
         }),
       ),
+    );
+  }
+
+  Future<VerifiedCreateJobSession> issueCreateJobAssertion(
+    CreateJob command,
+  ) async {
+    final session = currentCompanySession;
+    if (session == null) {
+      throw const CompanyBootstrapRefusal('Current company sign-in required');
+    }
+    final access = await _authorizeJobCommand(
+      session,
+      command.companyId,
+      command.shopId,
+    );
+    if (session is RestrictedUserSession) {
+      _requireJobAction(access, CompanyJobAction.create);
+      return _issueRestrictedCreateJob(command, session, access.custody);
+    }
+    final proof = await _ownerJobProof(
+      session as OwnerSession,
+      access,
+      action: CompanyJobAction.create,
+      jobId: command.jobId,
+      requestId: command.requestId,
+      commitment: command.commitment,
     );
     return CreateJobAuthorization(
       db: db,
@@ -779,88 +847,21 @@ final class CompanyEnrollment {
     RenameJob command,
   ) async {
     final session = currentSession;
-    final custody = await _readCustody();
-    if (session == null || custody == null || custody.status != 'active') {
-      throw const CompanyBootstrapRefusal('Administrator sign-in required');
+    if (session == null) {
+      throw const CompanyBootstrapRefusal('Current company sign-in required');
     }
-    await _checkBinding(custody, requireActive: true);
-    if (command.companyId != custody.company ||
-        command.shopId != custody.shop) {
-      throw const CompanyBootstrapRefusal('Command is outside this company');
-    }
-    final trust = await installation.readCompanyTrust(db);
-    if (trust == null || trust.companyId.value != custody.company) {
-      throw const CompanyBootstrapRefusal('Company trust is unavailable');
-    }
-    session.validateAuthority(trust, installation.knownSecurityFloors);
-    final facts =
-        await (db.select(db.companyAuthorityFacts)..where(
-              (t) =>
-                  t.companyId.equals(custody.company) &
-                  t.commitment.equals(trust.factsCommitment),
-            ))
-            .getSingle();
-    final signed = jsonDecode(facts.signedBytes) as Map<String, dynamic>;
-    final body = signed['body'] as Map<String, dynamic>;
-    if (body['v'] != 2) {
-      throw const CompanyBootstrapRefusal('Production facts version refused');
-    }
-    final membership = await resolveCompanyMembership(
-      db: db,
-      installation: installation,
+    final access = await _authorizeJobCommand(
+      session,
+      command.companyId,
+      command.shopId,
     );
-    final device = membership.device;
-    final user = membership.user;
-    final identity = installation.identity!;
-    session.validateCommand(
-      company: custody.company,
-      shop: custody.shop,
-      user: custody.user,
-      device: custody.device,
-      installation: identity.id.value,
-      generation: identity.generation.value,
-      session: session.sessionId,
-    );
-    final assertion = <String, Object?>{
-      'v': custody.isMember ? 3 : 2,
-      if (custody.isMember) 'membership': membership.proofCommitment,
-      'company': custody.company,
-      'shop': custody.shop,
-      'job': command.jobId,
-      'request': command.requestId,
-      'command': command.commitment,
-      'user': custody.user,
-      'device': custody.device,
-      'installation': identity.id.value,
-      'generation': identity.generation.value,
-      'grant': custody.grant,
-      'credential': user['credential'],
-      'permission': user['permission'],
-      'authority': trust.authorityVersion,
-      'facts': trust.factsCommitment,
-      'session': session.sessionId,
-    };
-    if (device['grant'] != custody.grant ||
-        device['installation'] != identity.id.value ||
-        device['generation'] != identity.generation.value) {
-      throw const CompanyBootstrapRefusal('Installation grant differs');
-    }
-    final canonical = _securityCanonical(assertion);
-    final pair = await Ed25519().newKeyPairFromSeed(installation._record!.seed);
-    final signature = await Ed25519().sign(
-      utf8.encode(
-        '${custody.isMember ? 'wiredpart.job.name.authorization@2:' : 'wiredpart.job.name.authorization@1:'}$canonical',
-      ),
-      keyPair: pair,
-    );
-    final proof = Uint8List.fromList(
-      utf8.encode(
-        _securityCanonical({
-          'body': assertion,
-          'signature': base64Encode(signature.bytes),
-          if (custody.isMember) 'membership': membership.certificateBytes,
-        }),
-      ),
+    final proof = await _ownerJobProof(
+      session,
+      access,
+      action: CompanyJobAction.rename,
+      jobId: command.jobId,
+      requestId: command.requestId,
+      commitment: command.commitment,
     );
     return RenameJobAuthorization(
       db: db,
@@ -872,88 +873,21 @@ final class CompanyEnrollment {
     SetJobLifecycle command,
   ) async {
     final session = currentSession;
-    final custody = await _readCustody();
-    if (session == null || custody == null || custody.status != 'active') {
-      throw const CompanyBootstrapRefusal('Administrator sign-in required');
+    if (session == null) {
+      throw const CompanyBootstrapRefusal('Current company sign-in required');
     }
-    await _checkBinding(custody, requireActive: true);
-    if (command.companyId != custody.company ||
-        command.shopId != custody.shop) {
-      throw const CompanyBootstrapRefusal('Command is outside this company');
-    }
-    final trust = await installation.readCompanyTrust(db);
-    if (trust == null || trust.companyId.value != custody.company) {
-      throw const CompanyBootstrapRefusal('Company trust is unavailable');
-    }
-    session.validateAuthority(trust, installation.knownSecurityFloors);
-    final facts =
-        await (db.select(db.companyAuthorityFacts)..where(
-              (t) =>
-                  t.companyId.equals(custody.company) &
-                  t.commitment.equals(trust.factsCommitment),
-            ))
-            .getSingle();
-    final signed = jsonDecode(facts.signedBytes) as Map<String, dynamic>;
-    final body = signed['body'] as Map<String, dynamic>;
-    if (body['v'] != 2) {
-      throw const CompanyBootstrapRefusal('Production facts version refused');
-    }
-    final membership = await resolveCompanyMembership(
-      db: db,
-      installation: installation,
+    final access = await _authorizeJobCommand(
+      session,
+      command.companyId,
+      command.shopId,
     );
-    final device = membership.device;
-    final user = membership.user;
-    final identity = installation.identity!;
-    session.validateCommand(
-      company: custody.company,
-      shop: custody.shop,
-      user: custody.user,
-      device: custody.device,
-      installation: identity.id.value,
-      generation: identity.generation.value,
-      session: session.sessionId,
-    );
-    final assertion = <String, Object?>{
-      'v': custody.isMember ? 3 : 2,
-      if (custody.isMember) 'membership': membership.proofCommitment,
-      'company': custody.company,
-      'shop': custody.shop,
-      'job': command.jobId,
-      'request': command.requestId,
-      'command': command.commitment,
-      'user': custody.user,
-      'device': custody.device,
-      'installation': identity.id.value,
-      'generation': identity.generation.value,
-      'grant': custody.grant,
-      'credential': user['credential'],
-      'permission': user['permission'],
-      'authority': trust.authorityVersion,
-      'facts': trust.factsCommitment,
-      'session': session.sessionId,
-    };
-    if (device['grant'] != custody.grant ||
-        device['installation'] != identity.id.value ||
-        device['generation'] != identity.generation.value) {
-      throw const CompanyBootstrapRefusal('Installation grant differs');
-    }
-    final canonical = _securityCanonical(assertion);
-    final pair = await Ed25519().newKeyPairFromSeed(installation._record!.seed);
-    final signature = await Ed25519().sign(
-      utf8.encode(
-        '${custody.isMember ? 'wiredpart.job.lifecycle.authorization@2:' : 'wiredpart.job.lifecycle.authorization@1:'}$canonical',
-      ),
-      keyPair: pair,
-    );
-    final proof = Uint8List.fromList(
-      utf8.encode(
-        _securityCanonical({
-          'body': assertion,
-          'signature': base64Encode(signature.bytes),
-          if (custody.isMember) 'membership': membership.certificateBytes,
-        }),
-      ),
+    final proof = await _ownerJobProof(
+      session,
+      access,
+      action: CompanyJobAction.manageLifecycle,
+      jobId: command.jobId,
+      requestId: command.requestId,
+      commitment: command.commitment,
     );
     return JobLifecycleAuthorization(
       db: db,
@@ -965,88 +899,21 @@ final class CompanyEnrollment {
     PatchJobDetails command,
   ) async {
     final session = currentSession;
-    final custody = await _readCustody();
-    if (session == null || custody == null || custody.status != 'active') {
-      throw const CompanyBootstrapRefusal('Administrator sign-in required');
+    if (session == null) {
+      throw const CompanyBootstrapRefusal('Current company sign-in required');
     }
-    await _checkBinding(custody, requireActive: true);
-    if (command.companyId != custody.company ||
-        command.shopId != custody.shop) {
-      throw const CompanyBootstrapRefusal('Command is outside this company');
-    }
-    final trust = await installation.readCompanyTrust(db);
-    if (trust == null || trust.companyId.value != custody.company) {
-      throw const CompanyBootstrapRefusal('Company trust is unavailable');
-    }
-    session.validateAuthority(trust, installation.knownSecurityFloors);
-    final facts =
-        await (db.select(db.companyAuthorityFacts)..where(
-              (t) =>
-                  t.companyId.equals(custody.company) &
-                  t.commitment.equals(trust.factsCommitment),
-            ))
-            .getSingle();
-    final signed = jsonDecode(facts.signedBytes) as Map<String, dynamic>;
-    final body = signed['body'] as Map<String, dynamic>;
-    if (body['v'] != 2) {
-      throw const CompanyBootstrapRefusal('Production facts version refused');
-    }
-    final membership = await resolveCompanyMembership(
-      db: db,
-      installation: installation,
+    final access = await _authorizeJobCommand(
+      session,
+      command.companyId,
+      command.shopId,
     );
-    final device = membership.device;
-    final user = membership.user;
-    final identity = installation.identity!;
-    session.validateCommand(
-      company: custody.company,
-      shop: custody.shop,
-      user: custody.user,
-      device: custody.device,
-      installation: identity.id.value,
-      generation: identity.generation.value,
-      session: session.sessionId,
-    );
-    final assertion = <String, Object?>{
-      'v': custody.isMember ? 3 : 2,
-      if (custody.isMember) 'membership': membership.proofCommitment,
-      'company': custody.company,
-      'shop': custody.shop,
-      'job': command.jobId,
-      'request': command.requestId,
-      'command': command.commitment,
-      'user': custody.user,
-      'device': custody.device,
-      'installation': identity.id.value,
-      'generation': identity.generation.value,
-      'grant': custody.grant,
-      'credential': user['credential'],
-      'permission': user['permission'],
-      'authority': trust.authorityVersion,
-      'facts': trust.factsCommitment,
-      'session': session.sessionId,
-    };
-    if (device['grant'] != custody.grant ||
-        device['installation'] != identity.id.value ||
-        device['generation'] != identity.generation.value) {
-      throw const CompanyBootstrapRefusal('Installation grant differs');
-    }
-    final canonical = _securityCanonical(assertion);
-    final pair = await Ed25519().newKeyPairFromSeed(installation._record!.seed);
-    final signature = await Ed25519().sign(
-      utf8.encode(
-        '${custody.isMember ? 'wiredpart.job.details.authorization@2:' : 'wiredpart.job.details.authorization@1:'}$canonical',
-      ),
-      keyPair: pair,
-    );
-    final proof = Uint8List.fromList(
-      utf8.encode(
-        _securityCanonical({
-          'body': assertion,
-          'signature': base64Encode(signature.bytes),
-          if (custody.isMember) 'membership': membership.certificateBytes,
-        }),
-      ),
+    final proof = await _ownerJobProof(
+      session,
+      access,
+      action: CompanyJobAction.editDetails,
+      jobId: command.jobId,
+      requestId: command.requestId,
+      commitment: command.commitment,
     );
     return JobDetailsAuthorization(
       db: db,

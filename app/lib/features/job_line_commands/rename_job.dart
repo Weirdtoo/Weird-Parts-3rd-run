@@ -652,6 +652,11 @@ extension CompanyJobNameCommands on CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
+      await _authorizeJobReceipt(
+        ownerSession,
+        session,
+        CompanyJobAction.rename,
+      );
       return JobNameCommandReceipt._(result);
     });
   }
@@ -898,14 +903,17 @@ extension CompanyJobNameCommands on CompanyJobCommands {
   }) => _readJobs(
     session,
     CompanyJobRead.summary,
-    () => _projectJobs<CompanyJobSummary>(
-      session.identity,
-      (job, _, names, lifecycle, _) {
-        if (lifecycle.state != CompanyJobLifecycleState.live) return null;
-        final name = _JobNameResolution(job.name, names);
-        return (id: job.id, displayName: name.displayName);
-      },
-    ),
+    () => _projectJobs<CompanyJobSummary>(session.identity, (
+      job,
+      _,
+      names,
+      lifecycle,
+      _,
+    ) {
+      if (lifecycle.state != CompanyJobLifecycleState.live) return null;
+      final name = _JobNameResolution(job.name, names);
+      return (id: job.id, displayName: name.displayName);
+    }),
   );
 
   // Validate the same signed graph for both reads. Only the Owner projection
@@ -918,7 +926,8 @@ extension CompanyJobNameCommands on CompanyJobCommands {
       List<_NameOperation> names,
       CompanyJobLifecycleView lifecycle,
       List<CompanyJobDetail> details,
-    ) project,
+    )
+    project,
   ) async {
     final jobs = await _verifiedJobs(scope);
     final names = await _verifiedNames(scope);
@@ -950,21 +959,8 @@ extension CompanyJobNameCommands on CompanyJobCommands {
   }
 
   Future<bool> canRenameJobs(CompanySession owner) async {
-    if (owner is! OwnerSession) return false;
-    final scope = owner.identity;
     try {
-      final session = await enrollment.issueRenameJobAssertion(
-        RenameJob(
-          companyId: scope.companyId,
-          shopId: scope.shopId,
-          jobId: const Uuid().v4(),
-          requestId: const Uuid().v4(),
-          creationDigest: '0' * 64,
-          observedHeads: [],
-          name: 'Permission check',
-        ),
-      );
-      session.validateLiveOwner(owner);
+      await enrollment.requireJobAction(owner, CompanyJobAction.rename);
       return true;
     } catch (_) {
       return false;
