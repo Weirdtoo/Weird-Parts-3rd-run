@@ -19,8 +19,15 @@ const initialize = {
 };
 
 class _Link implements DiscoveryLink {
+  bool throwOnRead = false;
+  bool throwOnCancel = false;
+  DiscoveryBinding? _current = binding;
+  set current(DiscoveryBinding? value) => _current = value;
   @override
-  DiscoveryBinding? current = binding;
+  DiscoveryBinding? get current {
+    if (throwOnRead) throw StateError('private-marker');
+    return _current;
+  }
 
   final app = AppDiscovery(binding);
   final requests = <DiscoveryRequest>[];
@@ -43,7 +50,10 @@ class _Link implements DiscoveryLink {
   }
 
   @override
-  void cancel(DiscoveryRequest request) => cancelled.add(request);
+  void cancel(DiscoveryRequest request) {
+    if (throwOnCancel) throw StateError('private-marker');
+    cancelled.add(request);
+  }
 
   @override
   void close() => closed = true;
@@ -82,7 +92,184 @@ class _Peer {
       responses.map((m) => m['error']['code'] as int).toList();
 }
 
+class _HeldSink implements IOSink {
+  final firstFlush = Completer<void>();
+  final messages = <Map<String, dynamic>>[];
+  int flushes = 0;
+
+  @override
+  void add(List<int> bytes) {
+    if (flushes > 0 && !firstFlush.isCompleted) {
+      throw StateError('overlapping add');
+    }
+    messages.add(jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+  }
+
+  @override
+  Future<void> flush() async {
+    flushes++;
+    await firstFlush.future;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+List<int> _modern(int id, String method) =>
+    _frame({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': modern});
+
 void main() {
+  for (final condition in [
+    'live',
+    'cancel',
+    'restart',
+    'output error',
+    'EOF',
+  ]) {
+    test(
+      'a held stdout flush never overlaps a second response ($condition)',
+      () async {
+        final input = StreamController<List<int>>();
+        final output = _HeldSink();
+        final link = _Link();
+        final running = serveDiscovery(link, input.stream, output);
+        input.add([..._modern(1, 'tools/list'), ..._modern(2, 'tools/call')]);
+        await Future<void>.delayed(Duration.zero);
+        expect(output.messages.single['error']['code'], -32601);
+        expect(output.flushes, 1);
+        link.accept(0);
+        await Future<void>.delayed(Duration.zero);
+        expect(output.messages, hasLength(1));
+        if (condition == 'cancel') {
+          input.add(
+            _frame({
+              'jsonrpc': '2.0',
+              'method': 'notifications/cancelled',
+              'params': {'requestId': 1},
+            }),
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(link.cancelled, hasLength(1));
+        }
+        if (condition == 'restart') link.current = null;
+        if (condition == 'EOF') await input.close();
+        if (condition == 'output error') {
+          final failure = expectLater(
+            running,
+            throwsA(
+              isA<StateError>().having(
+                (e) => e.message,
+                'redacted',
+                'Discovery transport unavailable',
+              ),
+            ),
+          );
+          output.firstFlush.completeError(StateError('private-marker'));
+          await failure;
+          await input.close();
+        } else {
+          output.firstFlush.complete();
+          await Future<void>.delayed(Duration.zero);
+          if (condition == 'live') {
+            expect(output.messages.last['result']['tools'], isEmpty);
+            expect(output.flushes, 2);
+          } else if (condition == 'restart') {
+            expect(output.messages.last['error']['code'], -32603);
+          } else {
+            expect(output.messages, hasLength(1));
+          }
+          if (!input.isClosed) await input.close();
+          await running;
+        }
+        expect(link.closed, isTrue);
+      },
+    );
+  }
+
+  test('backpressure retires an overflowing writer without waiting on another read', () async {
+    final input = StreamController<List<int>>();
+    final output = _HeldSink();
+    final link = _Link();
+    final running = serveDiscovery(link, input.stream, output);
+    final failure = expectLater(running, throwsStateError);
+    input.add([for (var i = 0; i < 33; i++) ..._modern(i, 'tools/call')]);
+    await failure;
+    expect(link.closed, isTrue);
+    expect(output.messages, isEmpty);
+    await input.close();
+  });
+
+  test('invalid init cancellation is ignored and pings work in both handshake windows', () async {
+    final p = _Peer();
+    p.send(1, 'initialize', {...initialize, 'protocolVersion': '2025-06-18'});
+    p.notify('notifications/cancelled', {'requestId': 1});
+    expect(p.link.cancelled, isEmpty);
+    p.send(2, 'ping', {});
+    final init = p.link.app.answer(p.link.requests.first);
+    p.link.accept(1);
+    await p.pump();
+    expect(p.responses.single, {'jsonrpc': '2.0', 'id': 2, 'result': {}});
+    p.link.replies.first.complete(init);
+    await p.pump();
+    expect(p.responses.last['result']['protocolVersion'], legacyMcp);
+    p.send(3, 'ping', {});
+    p.link.accept(2);
+    await p.pump();
+    expect(p.responses.last, {'jsonrpc': '2.0', 'id': 3, 'result': {}});
+    p.notify('notifications/initialized', {});
+    p.send(4, 'tools/list', {});
+    p.link.accept(3);
+    await p.pump();
+    expect(p.responses.last['result'], {'tools': []});
+  });
+
+  for (final fail in ['timeout', 'duplicate', 'link error']) {
+    test('a failed initialize retires the exchange ($fail)', () async {
+      final p = _Peer(
+        timeout: fail == 'timeout' ? Duration.zero : const Duration(seconds: 5),
+      );
+      p.send(1, 'initialize', initialize);
+      if (fail == 'duplicate') p.send(1, 'initialize', initialize);
+      if (fail == 'link error') {
+        p.link.replies.first.completeError(StateError('private-marker'));
+      }
+      await p.pump();
+      p.notify('notifications/initialized', {});
+      p.send(2, 'tools/list', {});
+      p.send(3, 'tools/list');
+      p.send(4, 'ping', {});
+      expect(p.errors, [
+        fail == 'duplicate' ? -32600 : -32603,
+        -32603,
+        -32603,
+        -32603,
+      ]);
+      expect(p.link.requests, hasLength(1));
+    });
+  }
+
+  test(
+    'platform exceptions retire the exchange without disclosing diagnostics',
+    () async {
+      final p = _Peer();
+      p.send(1, 'tools/list');
+      p.link.throwOnRead = true;
+      p.link.accept(0);
+      await p.pump();
+      p.link.throwOnRead = false;
+      p.send(2, 'tools/list');
+      expect(p.errors, [-32603, -32603]);
+      expect(jsonEncode(p.responses), isNot(contains('private-marker')));
+      final q = _Peer(timeout: Duration.zero);
+      q.link.throwOnCancel = true;
+      q.send(1, 'tools/list');
+      await q.pump();
+      q.send(2, 'tools/list');
+      expect(q.errors, [-32603, -32603]);
+      expect(q.link.requests, hasLength(1));
+    },
+  );
+
   test(
     'stream pump keeps reading cancellation and drops work on EOF',
     () async {
@@ -249,7 +436,7 @@ void main() {
       'supported': [modernMcp],
       'requested': '2099-01-01',
     });
-    p.send(4, 'initialize', {...initialize, 'protocolVersion': '2024-01-01'});
+    p.send(4, 'initialize', {...initialize, 'protocolVersion': 'bad'});
     p.send(5, 'tools/list', {...modern, 'cursor': 'unknown'});
     expect(p.errors, [-32602, -32602, -32022, -32602, -32602]);
     expect(p.link.requests, isEmpty);

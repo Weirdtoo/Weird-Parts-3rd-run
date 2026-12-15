@@ -69,7 +69,7 @@ const _capabilitiesKey = 'io.modelcontextprotocol/clientCapabilities';
 const _info = {'name': 'wired-parts', 'version': '0.1.0'};
 const _capabilities = {'tools': <String, Object>{}};
 
-enum _Phase { fresh, initializing, awaitingReady, legacy, modern }
+enum _Phase { fresh, initializing, awaitingReady, legacy, modern, failed }
 
 /// The packaged helper supplies its verified link and the two stdio streams.
 /// Do not wait for the app here. A cancellation may arrive on the next line.
@@ -78,16 +78,56 @@ Future<void> serveDiscovery(
   Stream<List<int>> input,
   IOSink output,
 ) async {
-  final server = DesktopDiscovery(link, output.add);
+  // A single writer owns add + flush. Queue work, not pre-authorized bytes,
+  // so cancellation, expiry and endpoint changes still win while blocked.
+  final writes = StreamController<void Function()>();
+  var queued = 0;
+  var failed = false;
+  late final DesktopDiscovery server;
+
+  void stop([Object? error]) {
+    if (writes.isClosed) return;
+    failed = error != null;
+    server.close();
+    unawaited(writes.close());
+  }
+
+  void schedule(void Function() render) {
+    if (writes.isClosed) return;
+    if (queued >= 32) return stop(StateError('Too many responses'));
+    queued++;
+    writes.add(render);
+  }
+
+  server = DesktopDiscovery(link, output.add, schedule: schedule);
+  final subscription = input.listen(server.add, onDone: stop, onError: stop);
   try {
-    await for (final bytes in input) {
-      server.add(bytes);
-      await output.flush();
+    await for (final render in writes.stream) {
+      if (writes.isClosed) break;
+      queued--;
+      render();
+      await output.flush().timeout(server.timeout);
     }
+  } catch (_) {
+    failed = true;
   } finally {
     server.close();
+    await subscription.cancel();
+  }
+  if (failed) throw StateError('Discovery transport unavailable');
+}
+
+void _immediate(void Function() render) => render();
+
+DiscoveryBinding? _readBinding(DiscoveryLink link) {
+  try {
+    return link.current;
+  } catch (_) {
+    return null;
   }
 }
+
+final _revision = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 
 final class _Pending {
   _Pending(this.request);
@@ -103,7 +143,19 @@ final class DesktopDiscovery {
     this._link,
     this._send, {
     this.timeout = const Duration(seconds: 5),
-  }) : _binding = _link.current;
+    this.schedule = _immediate,
+  }) : _binding = _readBinding(_link);
+
+  final void Function(void Function() render) schedule;
+  bool _retired = false;
+
+  bool get _isCurrent {
+    if (_retired || _binding == null || _readBinding(_link) != _binding) {
+      _retired = true;
+      return false;
+    }
+    return true;
+  }
 
   final DiscoveryLink _link;
   final DiscoveryBinding? _binding;
@@ -145,7 +197,11 @@ final class DesktopDiscovery {
       pending.timer.cancel();
     }
     _pending.clear();
-    _link.close();
+    try {
+      _link.close();
+    } catch (_) {
+      // The helper has already discarded its state. Never log platform errors.
+    }
   }
 
   void _line() {
@@ -170,7 +226,10 @@ final class DesktopDiscovery {
       if (params is! _Json) return;
       if (method == 'notifications/cancelled') {
         final target = params['requestId'];
-        if (target is int || target is String) _cancel(target);
+        if ((target is int || target is String) &&
+            _pending[target]?.request.method != DiscoveryMethod.initialize) {
+          _cancel(target);
+        }
       } else if (method == 'notifications/initialized' &&
           _phase == _Phase.awaitingReady) {
         _phase = _Phase.legacy;
@@ -182,6 +241,7 @@ final class DesktopDiscovery {
         (id is String && id.length <= 128))) {
       return _error(null, -32600, 'Invalid request');
     }
+    if (_phase == _Phase.failed) return _unavailable(id);
     if (_pending.containsKey(id)) {
       _cancel(id);
       return _error(id, -32600, 'Duplicate request');
@@ -200,7 +260,8 @@ final class DesktopDiscovery {
       final client = params['clientInfo'];
       if (_phase != _Phase.fresh ||
           (meta is _Json && meta.containsKey(_versionKey)) ||
-          params['protocolVersion'] != legacyMcp ||
+          params['protocolVersion'] is! String ||
+          !_revision.hasMatch(params['protocolVersion']) ||
           params['capabilities'] is! _Json ||
           client is! _Json ||
           client['name'] is! String ||
@@ -211,7 +272,10 @@ final class DesktopDiscovery {
       _legacyIds.add(id);
       return _start(id, legacyMcp, DiscoveryMethod.initialize);
     }
-    final legacy = _phase == _Phase.legacy;
+    final legacy =
+        _phase == _Phase.legacy ||
+        (method == 'ping' &&
+            (_phase == _Phase.initializing || _phase == _Phase.awaitingReady));
     if (legacy) {
       if (meta is _Json && meta.containsKey(_versionKey)) return _invalid(id);
     } else {
@@ -222,7 +286,7 @@ final class DesktopDiscovery {
       }
       final version = meta[_versionKey] as String;
       if (version != modernMcp) {
-        if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(version)) {
+        if (!_revision.hasMatch(version)) {
           return _invalid(id);
         }
         return _error(
@@ -256,17 +320,25 @@ final class DesktopDiscovery {
     final pending = _pending.remove(id);
     if (pending == null) return;
     pending.timer.cancel();
-    _link.cancel(pending.request);
+    if (pending.request.method == DiscoveryMethod.initialize) {
+      _phase = _Phase.failed;
+    }
+    try {
+      _link.cancel(pending.request);
+    } catch (_) {
+      _retired = true;
+    }
   }
 
   void _start(Object id, String protocol, DiscoveryMethod method) {
     final binding = _binding;
     if (binding == null ||
-        binding != _link.current ||
+        !_isCurrent ||
         binding.appBoot.isEmpty ||
         binding.connection.isEmpty ||
         _pending.length >= 8 ||
         _sequence >= _maxProbes) {
+      if (method == DiscoveryMethod.initialize) _phase = _Phase.failed;
       return _unavailable(id);
     }
     final pending = _Pending((
@@ -292,16 +364,28 @@ final class DesktopDiscovery {
       // The client must never receive a platform error, path or app metadata.
     }
     if (!identical(_pending[id], pending)) return;
-    _pending.remove(id);
     pending.timer.cancel();
+    schedule(() => _finish(id, pending, reply));
+  }
+
+  void _finish(Object id, _Pending pending, DiscoveryReply? reply) {
+    if (!identical(_pending[id], pending)) return;
+    _pending.remove(id);
     if (reply == null ||
         reply.request != pending.request ||
-        _link.current != _binding ||
+        !_isCurrent ||
+        _phase == _Phase.failed ||
         pending.clock.elapsed >= timeout ||
         !_noncePattern.hasMatch(reply.appNonce) ||
         reply.appNonce == pending.request.nonce ||
         !_used.add(reply.appNonce)) {
-      return _unavailable(id);
+      if (pending.request.method == DiscoveryMethod.initialize) {
+        _phase = _Phase.failed;
+      }
+      return _respond(id, 'error', {
+        'code': -32603,
+        'message': 'App unavailable',
+      });
     }
     final request = pending.request;
     if (request.method == DiscoveryMethod.initialize) {
@@ -331,8 +415,13 @@ final class DesktopDiscovery {
   void _unavailable(Object id) => _error(id, -32603, 'App unavailable');
   void _invalid(Object id) => _error(id, -32602, 'Invalid parameters');
 
-  void _error(Object? id, int code, String message, {_Json? data}) =>
-      _respond(id, 'error', {'code': code, 'message': message, 'data': ?data});
+  void _error(Object? id, int code, String message, {_Json? data}) => schedule(
+    () => _respond(id, 'error', {
+      'code': code,
+      'message': message,
+      'data': ?data,
+    }),
+  );
 
   void _respond(Object? id, String kind, _Json body) {
     if (!_closed) {
