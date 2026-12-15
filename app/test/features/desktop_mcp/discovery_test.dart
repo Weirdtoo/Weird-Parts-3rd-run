@@ -119,6 +119,74 @@ List<int> _modern(int id, String method) =>
     _frame({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': modern});
 
 void main() {
+  for (final scenario in ['cancel', 'duplicate', 'reuse']) {
+    test(
+      'an immediate queued error honors $scenario before the write',
+      () async {
+        final input = StreamController<List<int>>();
+        final output = _HeldSink();
+        final link = _Link()..current = null;
+        final running = serveDiscovery(link, input.stream, output);
+        input.add(_modern(1, 'tools/list'));
+        await Future<void>.delayed(Duration.zero);
+        expect(output.flushes, 1);
+        input.add(_modern(2, 'tools/list'));
+        if (scenario != 'duplicate') {
+          input.add(
+            _frame({
+              'jsonrpc': '2.0',
+              'method': 'notifications/cancelled',
+              'params': {'requestId': 2},
+            }),
+          );
+        }
+        if (scenario != 'cancel') input.add(_modern(2, 'tools/call'));
+        await Future<void>.delayed(Duration.zero);
+        output.firstFlush.complete();
+        await Future<void>.delayed(Duration.zero);
+        await input.close();
+        await running;
+        expect(output.messages.map((m) => m['error']['code']), [
+          -32603,
+          if (scenario == 'duplicate') -32600,
+          if (scenario == 'reuse') -32601,
+        ]);
+        expect(link.requests, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'a timeout awaiting render can be cancelled before same-ID reuse',
+    () async {
+      final link = _Link();
+      final writes = <void Function()>[];
+      final sent = <List<int>>[];
+      final server = DesktopDiscovery(
+        link,
+        sent.add,
+        schedule: writes.add,
+        timeout: Duration.zero,
+      );
+      addTearDown(server.close);
+      server.add(_modern(7, 'tools/list'));
+      await Future<void>.delayed(Duration.zero);
+      expect(link.cancelled, hasLength(1));
+      server.add(
+        _frame({
+          'jsonrpc': '2.0',
+          'method': 'notifications/cancelled',
+          'params': {'requestId': 7},
+        }),
+      );
+      server.add(_modern(7, 'tools/call'));
+      for (final write in writes) {
+        write();
+      }
+      expect(jsonDecode(utf8.decode(sent.single))['error']['code'], -32601);
+    },
+  );
+
   for (final condition in [
     'live',
     'cancel',

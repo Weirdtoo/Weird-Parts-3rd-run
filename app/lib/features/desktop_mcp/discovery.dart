@@ -129,7 +129,13 @@ DiscoveryBinding? _readBinding(DiscoveryLink link) {
 
 final _revision = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 
-final class _Pending {
+// Associate every queued reply, including immediate and timeout errors,
+// with one request lifetime until the writer renders or cancels it.
+sealed class _Slot {}
+
+final class _QueuedError extends _Slot {}
+
+final class _Pending extends _Slot {
   _Pending(this.request);
   final DiscoveryRequest request;
   final clock = Stopwatch()..start();
@@ -161,7 +167,8 @@ final class DesktopDiscovery {
   final DiscoveryBinding? _binding;
   final Duration timeout;
   final void Function(List<int> frame) _send;
-  final _pending = <Object, _Pending>{};
+  final _pending = <Object, _Slot>{};
+  Object? _initializationId;
   final _used = <String>{};
   final _legacyIds = <Object>{};
   final _bytes = <int>[];
@@ -193,7 +200,7 @@ final class DesktopDiscovery {
     if (_closed) return;
     _closed = true;
     _bytes.clear();
-    for (final pending in _pending.values) {
+    for (final pending in _pending.values.whereType<_Pending>()) {
       pending.timer.cancel();
     }
     _pending.clear();
@@ -227,7 +234,7 @@ final class DesktopDiscovery {
       if (method == 'notifications/cancelled') {
         final target = params['requestId'];
         if ((target is int || target is String) &&
-            _pending[target]?.request.method != DiscoveryMethod.initialize) {
+            target != _initializationId) {
           _cancel(target);
         }
       } else if (method == 'notifications/initialized' &&
@@ -241,11 +248,11 @@ final class DesktopDiscovery {
         (id is String && id.length <= 128))) {
       return _error(null, -32600, 'Invalid request');
     }
-    if (_phase == _Phase.failed) return _unavailable(id);
     if (_pending.containsKey(id)) {
       _cancel(id);
       return _error(id, -32600, 'Duplicate request');
     }
+    if (_phase == _Phase.failed) return _unavailable(id);
     if (_phase == _Phase.legacy ||
         _phase == _Phase.initializing ||
         _phase == _Phase.awaitingReady) {
@@ -269,6 +276,7 @@ final class DesktopDiscovery {
         return _invalid(id);
       }
       _phase = _Phase.initializing;
+      _initializationId = id;
       _legacyIds.add(id);
       return _start(id, legacyMcp, DiscoveryMethod.initialize);
     }
@@ -318,7 +326,7 @@ final class DesktopDiscovery {
 
   void _cancel(Object? id) {
     final pending = _pending.remove(id);
-    if (pending == null) return;
+    if (pending is! _Pending) return;
     pending.timer.cancel();
     if (pending.request.method == DiscoveryMethod.initialize) {
       _phase = _Phase.failed;
@@ -336,7 +344,7 @@ final class DesktopDiscovery {
         !_isCurrent ||
         binding.appBoot.isEmpty ||
         binding.connection.isEmpty ||
-        _pending.length >= 8 ||
+        _pending.values.whereType<_Pending>().length >= 8 ||
         _sequence >= _maxProbes) {
       if (method == DiscoveryMethod.initialize) _phase = _Phase.failed;
       return _unavailable(id);
@@ -415,13 +423,17 @@ final class DesktopDiscovery {
   void _unavailable(Object id) => _error(id, -32603, 'App unavailable');
   void _invalid(Object id) => _error(id, -32602, 'Invalid parameters');
 
-  void _error(Object? id, int code, String message, {_Json? data}) => schedule(
-    () => _respond(id, 'error', {
-      'code': code,
-      'message': message,
-      'data': ?data,
-    }),
-  );
+  void _error(Object? id, int code, String message, {_Json? data}) {
+    final slot = _QueuedError();
+    if (id != null) _pending[id] = slot;
+    schedule(() {
+      if (id != null) {
+        if (!identical(_pending[id], slot)) return;
+        _pending.remove(id);
+      }
+      _respond(id, 'error', {'code': code, 'message': message, 'data': ?data});
+    });
+  }
 
   void _respond(Object? id, String kind, _Json body) {
     if (!_closed) {
