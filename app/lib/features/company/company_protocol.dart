@@ -26,6 +26,10 @@ final class _CompanyCustody {
   String? get recoverySource => values['source'] as String?;
   String? get factsCommitment => values['facts'] as String?;
   String? get packageDigest => values['digest'] as String?;
+  String? get checkpoint => values['checkpoint'] as String?;
+  String? get journal => values['fork'] as String?;
+  bool get held => journal?.startsWith('!') ?? false;
+  String? get decision => values['decision'] as String?;
   int get attempts => values['attempts'] as int;
   Uint8List get rootSeed => base64Decode(values['rootSeed'] as String);
   Uint8List? get recoverySeed => values['recoverySeed'] == null
@@ -107,7 +111,32 @@ final class _CompanyCustody {
     final member = raw['v'] == 2;
     final keys = member
         ? memberKeys
-        : {...ownerKeys, if (raw['v'] == 3) 'enrollment'};
+        : {
+            ...ownerKeys,
+            if (raw['v'] == 3) 'enrollment',
+            if (raw.containsKey('checkpoint')) 'checkpoint',
+            if (raw.containsKey('fork')) 'fork',
+            if (raw.containsKey('decision')) 'decision',
+          };
+    if (raw.containsKey('decision')) {
+      if (member || !(raw['fork'] as String).startsWith('!')) {
+        _checkpointRefusal();
+      }
+      _joinHash(raw['decision']);
+    }
+    if (raw.containsKey('fork') &&
+        (member ||
+            raw['status'] != 'active' ||
+            raw['fork'] is! String ||
+            !RegExp(r'^!?[0-9a-f]{64}$').hasMatch(raw['fork'] as String))) {
+      throw const FormatException('Invalid authority journal');
+    }
+    if (raw.containsKey('checkpoint')) {
+      if (member || raw['status'] != 'active') {
+        throw const FormatException('Invalid checkpoint owner');
+      }
+      _joinHash(raw['checkpoint']);
+    }
     if (raw.keys.toSet().difference(keys).isNotEmpty ||
         keys.difference(raw.keys.toSet()).isNotEmpty ||
         ![1, 2, 3].contains(raw['v']) ||
@@ -978,15 +1007,26 @@ final class CompanyEnrollment {
         : _CompanyCustody.decode(state.bytes, revision: state.revision);
   }
 
-  Future<_CompanyCustody> _writeCustody(_CompanyCustody next) async {
+  Future<_CompanyCustody> _writeCustody(
+    _CompanyCustody next, {
+    bool confirmLostReply = false,
+  }) async {
     final revision = const Uuid().v4();
     final bytes = next.encode();
-    await installation.store.compareAndSwapState(
-      _namespace,
-      expectedRevision: next.revision,
-      nextRevision: revision,
-      bytes: bytes,
-    );
+    try {
+      await installation.store.compareAndSwapState(
+        _namespace,
+        expectedRevision: next.revision,
+        nextRevision: revision,
+        bytes: bytes,
+      );
+    } catch (_) {
+      if (!confirmLostReply) rethrow;
+      final result = await installation.store.readState(_namespace);
+      if (result?.revision != revision || !listEquals(result?.bytes, bytes)) {
+        rethrow;
+      }
+    }
     return _CompanyCustody.decode(bytes, revision: revision);
   }
 
@@ -1056,6 +1096,7 @@ final class CompanyEnrollment {
     required bool requireActive,
   }) async {
     final pendingContinuation = !requireActive && custody.status == 'pending';
+    if (custody.held) _checkpointRefusal();
     if (installation.readiness != InstallationReadiness.ready &&
         !pendingContinuation) {
       throw const CompanyBootstrapRefusal('Installation needs recovery');
@@ -1226,6 +1267,9 @@ final class CompanyEnrollment {
     required CompanyContinuityPolicy policy,
     required File sourceFile,
     required String sourcePassphrase,
+    String? expectedCheckpoint,
+    CompanyRecoveryFork? fork,
+    String? selectedHead,
     required String newPin,
     required String newRecoveryPassphrase,
     required File newRecoveryFile,
@@ -1252,10 +1296,44 @@ final class CompanyEnrollment {
       throw const CompanyBootstrapRefusal('Recovery package exceeds capacity');
     }
     final bytes = await sourceFile.readAsBytes();
-    final source = await _verifyRecoverySource(
+    if ((fork == null) != (selectedHead == null) ||
+        (expectedCheckpoint != null &&
+            !expectedCheckpoint.startsWith(
+              hashes.sha256.convert(bytes).toString(),
+            ))) {
+      throw const CompanyBootstrapRefusal('The registered checkpoint differs');
+    }
+    final package = await _verifyRecoverySource(
       Uint8List.fromList(bytes),
       sourcePassphrase,
     );
+    if (package.payload['registration'] != null ||
+        _isRegisteredSuccessor(package.body)) {
+      await _verifyActivation(
+        expectedCheckpoint,
+        package.payload['root'] as String,
+        package.body,
+        package.payload['registration'],
+      );
+    } else if (expectedCheckpoint != null &&
+        expectedCheckpoint != package.digest) {
+      _checkpointRefusal();
+    }
+    if (fork != null && expectedCheckpoint == null) _checkpointRefusal();
+    final source = fork == null
+        ? _VerifiedRecovery(
+            package.payload,
+            package.body,
+            package.floors,
+            package.digest,
+            reference: expectedCheckpoint,
+          )
+        : await fork._resolve(
+            package,
+            selectedHead!,
+            expectedCheckpoint!,
+            this,
+          );
     if (source.body['authority'] == 17) {
       throw const CompanyBootstrapRefusal('Recovery lineage capacity reached');
     }
@@ -1284,6 +1362,15 @@ final class CompanyEnrollment {
       }
       _requireRecoveryFloors(source.floors);
       final root = await Ed25519().newKeyPair();
+      final generatedGrant = const Uuid().v4();
+      _requireSuccessorCapacity(
+        installation._record!,
+        source.body,
+        source.floors,
+        generatedGrant,
+        Uint8List.fromList((await root.extractPublicKey()).bytes),
+        source.digest,
+      );
       final recovery = await Ed25519().newKeyPair();
       final salt = _secureRandom(16);
       final verifier = await _deriveCompanySecret(newPin, salt);
@@ -1297,7 +1384,7 @@ final class CompanyEnrollment {
               'shop': source.body['shop'],
               'user': (source.body['users'] as List).single['id'],
               'device': await db.settingsDao.ensureDeviceId(),
-              'grant': const Uuid().v4(),
+              'grant': generatedGrant,
               'intent': const Uuid().v4(),
               'installation': installed.id.value,
               'generation': installed.generation.value,
@@ -1372,7 +1459,11 @@ final class CompanyEnrollment {
       newRecoveryPassphrase,
       newRecoveryFile,
     );
-    await _activate(custody!);
+    if (fork == null) {
+      await _activate(custody!);
+    } else {
+      await fork._activateResolution(this, custody!, selectedHead!);
+    }
     return _identity((await _readCustody())!);
   }
 
@@ -1434,8 +1525,30 @@ final class CompanyEnrollment {
     floors['grant.${custody.grant}'] = 1;
     floors['credential.${custody.user}'] = userCredential;
     floors['permission.${custody.user}'] = userPermission;
+    final registered =
+        source.payload['registration'] != null ||
+        _isRegisteredSuccessor(source.body);
+    if (source.fork != null || registered) {
+      _checkRecoveryAdvance(
+        floors,
+        source.floors,
+        source.body,
+        custody.authority,
+      );
+    }
     final manifest = <String, Object?>{
-      'v': 1,
+      'v': source.fork != null
+          ? 3
+          : registered
+          ? 2
+          : 1,
+      if (source.fork != null)
+        'resolution': source.fork
+      else if (registered)
+        'checkpoint': {
+          'registration': source.payload['registration'],
+          'reference': source.reference,
+        },
       'previous': oldCommitment,
       'previousRoot': source.payload['root'],
       'company': custody.company,
@@ -1455,7 +1568,7 @@ final class CompanyEnrollment {
     };
     final rotation = await Ed25519().sign(
       utf8.encode(
-        'wiredpart.company.recovery.rotate@1:${_securityCanonical(manifest)}',
+        '${_rotationDomain(manifest)}${_securityCanonical(manifest)}',
       ),
       keyPair: oldRecoveryPair,
     );
@@ -1763,16 +1876,18 @@ final class CompanyEnrollment {
           });
     final factBody = (jsonDecode(fact.signedBytes)['body'] as Map);
     final user = (factBody['users'] as List).single as Map;
-    final floors = <String, int>{
-      ...installation.knownSecurityFloors,
+    final floors = _highestFloors([
+      installation.knownSecurityFloors,
       if (factBody['rotation'] is Map)
-        ...(((factBody['rotation'] as Map)['manifest'] as Map)['floors'] as Map)
+        (((factBody['rotation'] as Map)['manifest'] as Map)['floors'] as Map)
             .cast<String, int>(),
-      'authority.${custody.company}': custody.authority,
-      'grant.${custody.grant}': 1,
-      'credential.${custody.user}': user['credential'] as int,
-      'permission.${custody.user}': user['permission'] as int,
-    };
+      {
+        'authority.${custody.company}': custody.authority,
+        'grant.${custody.grant}': 1,
+        'credential.${custody.user}': user['credential'] as int,
+        'permission.${custody.user}': user['permission'] as int,
+      },
+    ]);
     final root = await (await Ed25519().newKeyPairFromSeed(custody.rootSeed))
         .extractPublicKey();
     final header = <String, Object?>{
@@ -1857,10 +1972,10 @@ final class CompanyEnrollment {
     if (hashes.sha256.convert(written).toString() != digest) {
       throw const CompanyBootstrapRefusal('Recovery package write differs');
     }
-    final roundTrip = await _decryptRecoveryPackage(
+    final roundTrip = (await _verifyRecoverySource(
       Uint8List.fromList(written),
       passphrase,
-    );
+    )).payload;
     if (roundTrip['company'] != custody.company ||
         roundTrip['package'] != custody.packageId ||
         roundTrip['recoverySeed'] != base64Encode(custody.recoverySeed!) ||
@@ -2011,7 +2126,7 @@ Future<Map<String, Object?>> _decryptRecoveryPackage(
   }
   final header = wrapper['header'];
   if (header is! Map<String, dynamic> ||
-      header['v'] != 1 ||
+      ![1, 2].contains(header['v']) ||
       header['kdf'] != _companyPinProfile ||
       header['salt'] is! String ||
       header['nonce'] is! String ||
@@ -2037,7 +2152,7 @@ Future<Map<String, Object?>> _decryptRecoveryPackage(
     );
     final payload = jsonDecode(utf8.decode(plain));
     if (payload is! Map<String, dynamic> ||
-        payload['v'] != 1 ||
+        payload['v'] != header['v'] ||
         payload['company'] != header['company'] ||
         payload['package'] != header['package']) {
       throw const CompanyBootstrapRefusal('Recovery payload differs');
@@ -2049,7 +2164,16 @@ Future<Map<String, Object?>> _decryptRecoveryPackage(
 }
 
 final class _VerifiedRecovery {
-  const _VerifiedRecovery(this.payload, this.body, this.floors, this.digest);
+  const _VerifiedRecovery(
+    this.payload,
+    this.body,
+    this.floors,
+    this.digest, {
+    this.reference,
+    this.fork,
+  });
+  final String? reference;
+  final Map<String, Object?>? fork;
   final Map<String, Object?> payload;
   final Map<String, dynamic> body;
   final Map<String, int> floors;
@@ -2078,7 +2202,10 @@ Future<_VerifiedRecovery> _verifyRecoverySource(
   String passphrase,
 ) async {
   final payload = await _decryptRecoveryPackage(bytes, passphrase);
-  const keys = <String>{
+  final registered = payload['v'] == 2;
+  final keys = <String>{
+    if (registered) 'registration',
+    if (registered) 'evidence',
     'v',
     'company',
     'shop',
@@ -2093,7 +2220,7 @@ Future<_VerifiedRecovery> _verifyRecoverySource(
   };
   if (payload.keys.toSet().difference(keys).isNotEmpty ||
       keys.difference(payload.keys.toSet()).isNotEmpty ||
-      payload['v'] != 1 ||
+      (!registered && payload['v'] != 1) ||
       payload['root'] is! String ||
       payload['recoverySeed'] is! String ||
       payload['facts'] is! String ||
@@ -2125,12 +2252,15 @@ Future<_VerifiedRecovery> _verifyRecoverySource(
   if (payload['company'] != body['company'] ||
       payload['shop'] != body['shop'] ||
       payload['user'] != (body['users'] as List).single['id'] ||
-      payload['package'] != recovery['package'] ||
+      (!registered && payload['package'] != recovery['package']) ||
       payload['authority'] != body['authority'] ||
       base64Encode(recoveryPublic.bytes) != recovery['key']) {
     throw const CompanyBootstrapRefusal('Recovery checkpoint identity differs');
   }
   final floors = _strictCompanyFloors(payload['floors']);
+  if (registered) {
+    await _verifyCheckpointRegistration(payload, body);
+  }
   final company = body['company'] as String;
   final user = (body['users'] as List).single as Map;
   final device = (body['devices'] as List).single as Map;
@@ -2336,8 +2466,10 @@ Future<Map<String, dynamic>> _verifyFactLineage({
   Future<Map<String, dynamic>> verifyOne(
     String encoded,
     Uint8List root,
-    int depth,
-  ) async {
+    int depth, {
+    Map<String, dynamic>? common,
+    String? commonRoot,
+  }) async {
     if (depth > 16) {
       throw const CompanyBootstrapRefusal('Recovery lineage capacity reached');
     }
@@ -2354,7 +2486,7 @@ Future<Map<String, dynamic>> _verifyFactLineage({
     final commitment = hashes.sha256
         .convert(utf8.encode(_securityCanonical(body)))
         .toString();
-    if (!seen.add(commitment) ||
+    if ((common == null && !seen.add(commitment)) ||
         body['v'] != 2 ||
         authority is! int ||
         authority < 1 ||
@@ -2418,7 +2550,9 @@ Future<Map<String, dynamic>> _verifyFactLineage({
       throw const CompanyBootstrapRefusal('Missing recovery rotation');
     }
     final manifest = rotation['manifest'] as Map<String, dynamic>;
-    const keys = <String>{
+    final keys = <String>{
+      if (manifest['v'] == 2) 'checkpoint',
+      if (manifest['v'] == 3) 'resolution',
       'v',
       'previous',
       'previousRoot',
@@ -2439,7 +2573,8 @@ Future<Map<String, dynamic>> _verifyFactLineage({
     };
     if (manifest.keys.toSet().difference(keys).isNotEmpty ||
         keys.difference(manifest.keys.toSet()).isNotEmpty ||
-        manifest['v'] != 1 ||
+        manifest['v'] is! int ||
+        !{1, 2, 3}.contains(manifest['v']) ||
         manifest['authority'] != authority ||
         manifest['root'] != base64Encode(root) ||
         manifest['company'] != body['company'] ||
@@ -2482,7 +2617,13 @@ Future<Map<String, dynamic>> _verifyFactLineage({
     if (priorRoot.length != 32) {
       throw const CompanyBootstrapRefusal('Invalid previous authority key');
     }
-    final prior = await verifyOne(predecessor, priorRoot, depth + 1);
+    if (common != null &&
+        (manifest['v'] != 2 ||
+            manifest['previous'] != _joinDigest(common) ||
+            manifest['previousRoot'] != commonRoot)) {
+      _checkpointRefusal();
+    }
+    final prior = common ?? await verifyOne(predecessor, priorRoot, depth + 1);
     if (prior['company'] != body['company'] ||
         prior['shop'] != body['shop'] ||
         (prior['users'] as List).single['id'] != user['id'] ||
@@ -2518,14 +2659,44 @@ Future<Map<String, dynamic>> _verifyFactLineage({
         }
       }
     }
-    final priorRecovery = prior['recovery'] as Map;
-    final recoveryKey = base64Decode(priorRecovery['key'] as String);
+    var resolver = (prior['recovery'] as Map)['key'] as String;
+    if (manifest['v'] == 1 && _isRegisteredSuccessor(prior)) {
+      _checkpointRefusal();
+    }
+    if (manifest['v'] != 1) {
+      _userBase64(rotation['signature'], 64);
+      _requireFreshRotation(prior, manifest, device);
+      if (manifest['v'] == 2) {
+        await _verifyRegisteredRotation(manifest, prior);
+      } else {
+        final selected = _rotationOf(prior);
+        final anchorRaw = older[selected['previous']];
+        if (selected['v'] != 2 || anchorRaw == null) _checkpointRefusal();
+        final anchor = jsonDecode(anchorRaw)['body'] as Map<String, dynamic>;
+        final proof = _resolutionBody(manifest);
+        final other = await verifyOne(
+          proof['other'] as String,
+          base64Decode(proof['otherRoot'] as String),
+          depth + 1,
+          common: anchor,
+          commonRoot: selected['previousRoot'] as String,
+        );
+        resolver = await _verifyResolution(
+          manifest,
+          anchor,
+          prior,
+          other,
+          device,
+        );
+      }
+    }
+    final recoveryKey = base64Decode(resolver);
     final proof = base64Decode(rotation['signature'] as String);
     if (recoveryKey.length != 32 ||
         proof.length != 64 ||
         !await Ed25519().verify(
           utf8.encode(
-            'wiredpart.company.recovery.rotate@1:${_securityCanonical(manifest)}',
+            '${_rotationDomain(manifest)}${_securityCanonical(manifest)}',
           ),
           signature: Signature(
             proof,
@@ -2608,6 +2779,13 @@ Future<bool> _companyCustodyReady(
   final custody = _CompanyCustody.decode(protected.bytes);
   if (custody.isMember) {
     return _memberCustodyReady(installation, db, record, custody);
+  }
+  if (custody.held) return false;
+  try {
+    await _registeredCheckpoint(db, custody, trust);
+    await _loadAuthorityJournal(db, custody, trust);
+  } catch (_) {
+    return false;
   }
   installation._membershipCommitment = trust.factsCommitment;
   final custodyRoot = await (await Ed25519().newKeyPairFromSeed(

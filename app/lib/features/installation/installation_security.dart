@@ -68,6 +68,9 @@ import '../job_line_commands/job_line_commands.dart'
 
 part '../company/company_protocol.dart';
 part '../company/company_users.dart';
+part '../company/company_administration.dart';
+part '../company/company_checkpoint.dart';
+part '../company/company_authority_fork.dart';
 part '../company/company_user_initial_provision.dart';
 part '../company/company_user_disable.dart';
 part '../company/company_user_state_codec.dart';
@@ -896,6 +899,132 @@ final class InstallationResetIntent {
   final ReceivingStoreGeneration _previousStoreGeneration;
 }
 
+// Version 3 changes only the floor keys. A single UUID can identify several
+// floors, so keep a first-use dictionary rather than repeating its text.
+// These wire codes are stable. Unrecognized keys are quoted verbatim.
+const _floorPrefixes = {
+  'a': 'authority',
+  'c': 'credential',
+  'p': 'permission',
+  'g': 'grant',
+  'd': 'delegation',
+  'G': 'revocation.grant',
+  'D': 'revocation.delegation',
+  'U': 'revocation.user',
+  'V': 'revocation.device',
+  'R': 'revocation.recovery',
+};
+
+List<Object> _compactFloors(Map<String, int> floors) {
+  final ids = <String, int>{};
+  final entries = <String, int>{};
+  for (final entry in floors.entries) {
+    final key = entry.key;
+    final split = key.lastIndexOf('.');
+    final id = key.substring(split + 1);
+    final prefix = split < 0 ? '' : key.substring(0, split);
+    final code = _floorPrefixes.entries
+        .where((item) => item.value == prefix)
+        .firstOrNull
+        ?.key;
+    if (code == null ||
+        !Uuid.isValidUUIDFormat(fromString: id) ||
+        id != id.toLowerCase()) {
+      entries[':$key'] = entry.value;
+      continue;
+    }
+    final index = ids.putIfAbsent(id, () => ids.length);
+    entries['$code$index'] = entry.value;
+  }
+  return [
+    base64Encode([for (final id in ids.keys) ...Uuid.parseHex128(id)]),
+    entries,
+  ];
+}
+
+Map<String, dynamic> _expandFloors(Object? encoded) {
+  const invalid = FormatException('Invalid compact security floors');
+  if (encoded is! List || encoded.length != 2 || encoded[0] is! String) {
+    throw invalid;
+  }
+  final ids = base64Decode(encoded[0] as String);
+  final entries = encoded[1];
+  if (entries is! Map<String, dynamic> ||
+      entries.length > 128 ||
+      ids.length % 16 != 0 ||
+      ids.length ~/ 16 > entries.length) {
+    throw invalid;
+  }
+  final result = <String, dynamic>{};
+  for (final entry in entries.entries) {
+    final key = entry.key;
+    if (key.length < 2) throw invalid;
+    final String full;
+    if (key.startsWith(':')) {
+      full = key.substring(1);
+    } else {
+      final prefix = _floorPrefixes[key[0]];
+      final index = int.tryParse(key.substring(1), radix: 10);
+      if (prefix == null ||
+          index == null ||
+          index < 0 ||
+          index >= ids.length ~/ 16) {
+        throw invalid;
+      }
+      full = '$prefix.${Uuid.unparse(ids, offset: index * 16)}';
+    }
+    if (result.containsKey(full)) throw invalid;
+    result[full] = entry.value;
+  }
+  return result;
+}
+
+// Recovery must leave room to seal a command as well as to open the store.
+// Measure every supported family using full-width commitments and scope IDs.
+void _requireRecoveryCapacity(
+  _InstallationRecord record,
+  CompanyTrustAnchor trust,
+  Map<String, int> floors,
+) {
+  final retained = _highestFloors([record.floors, floors]);
+  final digest = 'f' * 64;
+  final generation = record.storeGeneration.value;
+  for (final family in <CompanyCommandFamily?>[
+    null,
+    ...CompanyCommandFamily.values,
+  ]) {
+    final candidate = _InstallationRecord(
+      record.identity,
+      record.seed,
+      InstallationActivation.active,
+      record.storeGeneration,
+      retained,
+      companyTrust: trust,
+      storePathFingerprint: digest,
+      pendingCommand: family == null
+          ? null
+          : CompanyCommandIntent(
+              family: family,
+              receiptKey: digest,
+              operationCommitment: digest,
+              commandCommitment: digest,
+              beforeWitness: digest,
+              afterWitness: digest,
+              storeGeneration: generation,
+              companyId: trust.companyId.value,
+              lineId: generation,
+              originGeneration: generation,
+              requestId: generation,
+            ),
+    );
+    if (candidate.encode().length > kInstallationStateLimit) {
+      throw const CompanyBootstrapRefusal(
+        'Recovery exceeds protected installation capacity',
+      );
+    }
+  }
+}
+
 class _InstallationRecord {
   const _InstallationRecord(
     this.identity,
@@ -943,10 +1072,22 @@ class _InstallationRecord {
     if (companyTrust != null) 'storePath': storePathFingerprint,
   });
 
-  Uint8List encode() => Uint8List.fromList(
+  Uint8List encode() {
+    final original = _encode(compact: false);
+    if (companyTrust == null || original.length <= kInstallationStateLimit) {
+      return original;
+    }
+    return _encode(compact: true);
+  }
+
+  Uint8List _encode({required bool compact}) => Uint8List.fromList(
     utf8.encode(
       jsonEncode({
-        'v': companyTrust == null ? 1 : 2,
+        'v': companyTrust == null
+            ? 1
+            : compact
+            ? 3
+            : 2,
         'id': identity.id.value,
         'generation': identity.generation.value,
         'key': identity.keyReference,
@@ -954,7 +1095,7 @@ class _InstallationRecord {
         'seed': base64Encode(seed),
         'activation': activation.name,
         'store': storeGeneration.value,
-        'floors': floors,
+        'floors': compact ? _compactFloors(floors) : floors,
         'previousStore': previousStoreGeneration?.value,
         if (companyTrust != null) 'companyTrust': companyTrust!.encode(),
         if (companyTrust != null) 'pendingCommand': pendingCommand?.encode(),
@@ -970,7 +1111,7 @@ class _InstallationRecord {
     final value = jsonDecode(utf8.decode(bytes));
     if (value is! Map<String, dynamic> ||
         !((value['v'] == 1 && value.length == 10) ||
-            (value['v'] == 2 &&
+            ((value['v'] == 2 || value['v'] == 3) &&
                 value.length == 13 &&
                 value['storePath'] is String &&
                 RegExp(r'^[a-f0-9]{64}$')
@@ -993,7 +1134,10 @@ class _InstallationRecord {
       return decoded;
     }
 
-    final rawFloors = value['floors'];
+    final compact = value['v'] == 3;
+    final rawFloors = compact
+        ? _expandFloors(value['floors'])
+        : value['floors'];
     if (rawFloors is! Map<String, dynamic>) {
       throw const FormatException('Invalid security floors');
     }
@@ -1006,7 +1150,7 @@ class _InstallationRecord {
       }
       floors[entry.key] = entry.value as int;
     }
-    return _InstallationRecord(
+    final decoded = _InstallationRecord(
       InstallationIdentity(
         InstallationId(id('id')),
         InstallationGeneration(id('generation')),
@@ -1020,16 +1164,22 @@ class _InstallationRecord {
       previousStoreGeneration: value['previousStore'] == null
           ? null
           : ReceivingStoreGeneration(id('previousStore')),
-      companyTrust: value['v'] == 2
+      companyTrust: value['v'] != 1
           ? CompanyTrustAnchor.decode(value['companyTrust'])
           : null,
-      pendingCommand: value['v'] == 2 && value['pendingCommand'] != null
+      pendingCommand: value['v'] != 1 && value['pendingCommand'] != null
           ? CompanyCommandIntent.decode(value['pendingCommand'])
           : null,
-      storePathFingerprint: value['v'] == 2
+      storePathFingerprint: value['v'] != 1
           ? value['storePath'] as String
           : null,
     );
+    // Reject aliases, unused dictionary entries, duplicate JSON keys and
+    // noncanonical encodings, including v3 when the original form fits.
+    if (compact && !listEquals(decoded.encode(), bytes)) {
+      throw const FormatException('Noncanonical compact installation state');
+    }
+    return decoded;
   }
 }
 

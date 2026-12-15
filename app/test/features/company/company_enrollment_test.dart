@@ -1978,6 +1978,159 @@ void main() {
     },
   );
 
+  test('published recovery resumes once at a fresh destination after activation CAS interruption', () async {
+    final directory = Directory.systemTemp.createTempSync('recover-cas-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    File file(String name) => File(p.join(directory.path, name));
+    String digest(File package) =>
+        hashes.sha256.convert(package.readAsBytesSync()).toString();
+    String pin() => Random.secure().nextInt(10000).toString().padLeft(4, '0');
+    final sourcePhrase = const Uuid().v4();
+    final nextPhrase = const Uuid().v4();
+    final nextPin = pin();
+    final source = file('source.wpca');
+    final published = file('published.wpca');
+    final retry = file('retry.wpca');
+
+    final sourceDb = AppDatabase.forTesting(NativeDatabase(file('source.db')));
+    addTearDown(sourceDb.close);
+    final issuer = InstallationSecurity(
+      store: _MemoryStore(),
+      namespace: 'synthetic.recover-cas-source',
+    );
+    await issuer.start(sourceDb);
+    final original = await CompanyEnrollment(installation: issuer, db: sourceDb)
+        .create(
+          companyName: 'Recovery Crew',
+          policy: CompanyContinuityPolicy.localContinuity,
+          pin: pin(),
+          recoveryPassphrase: sourcePhrase,
+          recoveryFile: source,
+        );
+    final sourceDigest = digest(source);
+    final sourceTrust = (await issuer.readCompanyTrust(sourceDb))!;
+    final oldFloors = issuer.knownSecurityFloors;
+
+    const namespace = 'synthetic.recover-cas-target';
+    final store = _MemoryStore();
+    final custodyKey = companyCustodyNamespace(namespace);
+    Map<String, dynamic> custody() =>
+        jsonDecode(utf8.decode(store.states[custodyKey]!.bytes))
+            as Map<String, dynamic>;
+    late AppDatabase db;
+    late InstallationSecurity installation;
+    late CompanyEnrollment enrollment;
+    Future<void> open() async {
+      db = AppDatabase.forTesting(NativeDatabase(file('target.db')));
+      installation = InstallationSecurity(store: store, namespace: namespace);
+      await installation.start(db);
+      enrollment = CompanyEnrollment(installation: installation, db: db);
+    }
+
+    Future<CompanyIdentity> recover(File destination) => enrollment.recover(
+      policy: CompanyContinuityPolicy.localContinuity,
+      sourceFile: source,
+      sourcePassphrase: sourcePhrase,
+      newPin: nextPin,
+      newRecoveryPassphrase: nextPhrase,
+      newRecoveryFile: destination,
+    );
+    Future<Map<String, String>> signedFacts() async => {
+      for (final row in await db.select(db.companyAuthorityFacts).get())
+        row.commitment: hashes.sha256
+            .convert(utf8.encode(row.signedBytes))
+            .toString(),
+    };
+
+    await open();
+    addTearDown(() => db.close());
+    final targetId = installation.identity!.id.value;
+    expect(targetId, isNot(issuer.identity!.id.value));
+    final interrupted = StateError('interrupted recovery trust activation');
+    store.beforeCas = (name, bytes) async {
+      if (name == namespace &&
+          (jsonDecode(utf8.decode(bytes)) as Map)['companyTrust'] != null) {
+        expect(published.existsSync(), isTrue);
+        expect(custody()['digest'], digest(published));
+        throw interrupted;
+      }
+    };
+    await expectLater(recover(published), throwsA(same(interrupted)));
+    store.beforeCas = null;
+    final pending = custody();
+    expect(pending['status'], 'pending');
+    final replacementDigest = digest(published);
+    final facts = await signedFacts();
+    expect(facts, hasLength(2));
+    expect(
+      facts.keys,
+      containsAll([sourceTrust.factsCommitment, pending['facts']]),
+    );
+
+    await db.close();
+    await open();
+    expect(
+      await enrollment.readStatus(),
+      CompanyBootstrapStatus.pendingRecovery,
+    );
+    expect(await installation.readCompanyTrust(db), isNull);
+    await expectLater(
+      enrollment.signIn(nextPin),
+      throwsA(isA<CompanyBootstrapRefusal>()),
+    );
+    await expectLater(
+      recover(published),
+      throwsA(
+        isA<CompanyBootstrapRefusal>().having(
+          (e) => e.message,
+          'message',
+          contains('fresh destination'),
+        ),
+      ),
+    );
+    expect(
+      await enrollment.readStatus(),
+      CompanyBootstrapStatus.pendingRecovery,
+    );
+    final recovered = await recover(retry);
+    expect(digest(retry), replacementDigest);
+    expect(digest(published), replacementDigest);
+    expect(digest(source), sourceDigest);
+    expect(recovered.companyId, original.companyId);
+    expect(recovered.shopId, original.shopId);
+    expect(recovered.userId, original.userId);
+    expect(recovered.deviceId, pending['device']);
+    expect(recovered.deviceId, isNot(original.deviceId));
+    expect(recovered.packageId, pending['package']);
+    expect(recovered.packageId, isNot(original.packageId));
+
+    await db.close();
+    await open();
+    expect(await enrollment.readStatus(), CompanyBootstrapStatus.active);
+    expect(installation.identity!.id.value, targetId);
+    final trust = (await installation.readCompanyTrust(db))!;
+    expect(trust.authorityVersion, sourceTrust.authorityVersion + 1);
+    expect(trust.rootKey, isNot(orderedEquals(sourceTrust.rootKey)));
+    expect(trust.factsCommitment, pending['facts']);
+    final floors = installation.knownSecurityFloors;
+    for (final entry in oldFloors.entries) {
+      expect(floors[entry.key], greaterThanOrEqualTo(entry.value));
+    }
+    final credential = 'credential.${original.userId}';
+    expect(floors[credential], oldFloors[credential]! + 1);
+    final grant = 'grant.${pending['grant']}';
+    expect(oldFloors.containsKey(grant), isFalse);
+    expect(floors[grant], 1);
+    expect(custody()['recoverySeed'] == null, isTrue);
+    final witness = await db.select(db.companyBootstrapWitnesses).getSingle();
+    expect(witness.bootstrapId, pending['intent']);
+    expect(witness.packageId, recovered.packageId);
+    expect(witness.packageDigest, replacementDigest);
+    expect(witness.status, 'active');
+    expect(await signedFacts(), facts);
+    expect((await enrollment.signIn(nextPin)).isValid, isTrue);
+  });
+
   test('known credential floor refuses an older recovery checkpoint before mutation', () async {
     final directory = Directory.systemTemp.createTempSync('company-floor-');
     addTearDown(() => directory.deleteSync(recursive: true));

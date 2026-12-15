@@ -12,6 +12,7 @@ import '../installation/installation_security.dart';
 import '../shell/home_shell.dart';
 import '../nearby/nearby_controller.dart';
 import 'company_bootstrap.dart';
+import 'company_checkpoint_panel.dart';
 import 'company_jobs_panel.dart';
 import 'company_join_page.dart';
 import '../job_line_commands/job_line_commands.dart';
@@ -50,6 +51,8 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
   final _passphrase = TextEditingController();
   final _passphraseConfirmation = TextEditingController();
   final _sourcePassphrase = TextEditingController();
+  final _expectedCheckpoint = TextEditingController();
+  OwnerSession? _checkpointOwner;
   CompanyBootstrapStatus? _status;
   CompanySession? _session;
   List<CompanyUserChoice> _users = const [];
@@ -154,6 +157,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     _passphrase.dispose();
     _passphraseConfirmation.dispose();
     _sourcePassphrase.dispose();
+    _expectedCheckpoint.dispose();
     _userName.dispose();
     _userPin.dispose();
     _replacementPin.dispose();
@@ -175,6 +179,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     if (mounted) {
       setState(() {
         _session = null;
+        _checkpointOwner = null;
         _jobsInitialLoadFinished = false;
       });
     }
@@ -321,18 +326,26 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     );
   }
 
+  static const _authorityPackages = [
+    XTypeGroup(label: 'Wired Parts authority package', extensions: ['wpca']),
+  ];
+
+  Future<String?> _pickSource() async {
+    if (widget.pickSourcePath case final pick?) return pick();
+    return (await openFile(acceptedTypeGroups: _authorityPackages))?.path;
+  }
+
+  Future<String?> _pickDestination() async {
+    if (widget.pickRecoveryPath case final pick?) return pick();
+    return (await getSaveLocation(
+      suggestedName: 'company-authority.wpca',
+      acceptedTypeGroups: _authorityPackages,
+    ))?.path;
+  }
+
   Future<void> _chooseSourcePath() async {
     try {
-      final path = widget.pickSourcePath == null
-          ? (await openFile(
-              acceptedTypeGroups: const [
-                XTypeGroup(
-                  label: 'Wired Parts authority package',
-                  extensions: ['wpca'],
-                ),
-              ],
-            ))?.path
-          : await widget.pickSourcePath!();
+      final path = await _pickSource();
       if (mounted && path != null) {
         setState(() => _sourcePath = path);
       }
@@ -345,17 +358,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
 
   Future<void> _choosePath() async {
     try {
-      final path = widget.pickRecoveryPath == null
-          ? (await getSaveLocation(
-              suggestedName: 'company-authority.wpca',
-              acceptedTypeGroups: const [
-                XTypeGroup(
-                  label: 'Wired Parts authority package',
-                  extensions: ['wpca'],
-                ),
-              ],
-            ))?.path
-          : await widget.pickRecoveryPath!();
+      final path = await _pickDestination();
       if (mounted && path != null) setState(() => _recoveryPath = path);
     } catch (_) {
       if (mounted) setState(() => _error = 'Could not choose a recovery file.');
@@ -597,10 +600,31 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
   Future<void> _recover() async {
     if (_busy) return;
     final loginIntent = _loginIntentEpoch;
+    void clearInputs() {
+      _pin.clear();
+      _passphrase.clear();
+      _passphraseConfirmation.clear();
+      _sourcePassphrase.clear();
+      _expectedCheckpoint.clear();
+      _sourcePath = null;
+      _recoveryPath = null;
+    }
+
+    final checkpoint = _expectedCheckpoint.text.trim().toLowerCase();
+    if (checkpoint.isNotEmpty &&
+        !RegExp(r'^(?:[a-f0-9]{64}|[a-f0-9]{192})$').hasMatch(checkpoint)) {
+      clearInputs();
+      setState(
+        () => _error =
+            'Enter the complete recovery reference saved by the Owner.',
+      );
+      return;
+    }
     if (!_localContinuity ||
         !_authorityOnly ||
         _sourcePath == null ||
         _recoveryPath == null) {
+      clearInputs();
       setState(
         () => _error = 'Select the old authority package and a new recovery destination, then acknowledge local continuity and authority-only recovery.',
       );
@@ -608,9 +632,11 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     }
     if (_passphrase.text.isEmpty ||
         _passphrase.text != _passphraseConfirmation.text) {
+      clearInputs();
       setState(() => _error = 'Confirm the new recovery passphrase exactly.');
       return;
     }
+    final pin = _pin.text;
     setState(() {
       _busy = true;
       _error = null;
@@ -620,24 +646,17 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
         policy: CompanyContinuityPolicy.localContinuity,
         sourceFile: File(_sourcePath!),
         sourcePassphrase: _sourcePassphrase.text,
-        newPin: _pin.text,
+        expectedCheckpoint: checkpoint.isEmpty ? null : checkpoint,
+        newPin: pin,
         newRecoveryPassphrase: _passphrase.text,
         newRecoveryFile: File(_recoveryPath!),
         photosDirectory: await _photos(),
       );
-      if (mounted) setState(() => _status = CompanyBootstrapStatus.active);
-      if (!mounted || !_foreground || loginIntent != _loginIntentEpoch) {
-        _pin.clear();
-        _passphrase.clear();
-        _passphraseConfirmation.clear();
-        _sourcePassphrase.clear();
-        return;
-      }
-      final session = await _enrollment.signIn(_pin.text);
-      _pin.clear();
-      _passphrase.clear();
-      _passphraseConfirmation.clear();
-      _sourcePassphrase.clear();
+      if (!mounted) return;
+      clearInputs();
+      setState(() => _status = CompanyBootstrapStatus.active);
+      if (!_foreground || loginIntent != _loginIntentEpoch) return;
+      final session = await _enrollment.signIn(pin);
       if (mounted && _foreground && loginIntent == _loginIntentEpoch) {
         setState(() {
           _session = session;
@@ -649,6 +668,8 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
         await _enrollment.signOut();
       }
     } catch (error) {
+      if (!mounted) return;
+      clearInputs();
       await _refreshStatusAfterRefusal();
       if (mounted) {
         setState(
@@ -745,7 +766,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
             ),
           if (_status == CompanyBootstrapStatus.pendingRecovery)
             const Text(
-              'Select the same source package and enter the same new PIN and destinations to finish recovery.',
+              'Use the same source package, reference, PIN and passphrases. Choose a new, unused destination to finish recovery.',
             ),
           if (_status == CompanyBootstrapStatus.unjoined)
             TextButton(
@@ -756,7 +777,14 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
                       _passphrase.clear();
                       _passphraseConfirmation.clear();
                       _sourcePassphrase.clear();
-                      setState(() => _recovering = !_recovering);
+                      _pin.clear();
+                      _expectedCheckpoint.clear();
+                      setState(() {
+                        _sourcePath = null;
+                        _recoveryPath = null;
+                        _error = null;
+                        _recovering = !_recovering;
+                      });
                     },
               child: Text(
                 _recovering
@@ -788,6 +816,19 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
               obscureText: true,
               decoration: const InputDecoration(
                 labelText: 'Old package passphrase',
+              ),
+            ),
+          if (_recovering)
+            TextField(
+              key: const Key('expected-checkpoint'),
+              controller: _expectedCheckpoint,
+              enabled: !_busy,
+              enableSuggestions: false,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: 'Saved recovery reference',
+                helperText: 'Use the reference saved separately. Leave blank only for an original, unrefreshed package.',
+                helperMaxLines: 3,
               ),
             ),
           TextField(
@@ -913,6 +954,28 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       ]);
     }
     final identity = session.identity;
+    if (session is OwnerSession &&
+        identity.isAuthorityOwner &&
+        identical(_checkpointOwner, session)) {
+      return _frame('Authority recovery', [
+        CompanyCheckpointPanel(
+          key: ObjectKey(session),
+          enrollment: _enrollment,
+          owner: session,
+          pickSource: _pickSource,
+          pickDestination: _pickDestination,
+          onClose: () {
+            if (mounted && identical(_session, session)) {
+              setState(() {
+                _jobsInitialLoadFinished = false;
+                _checkpointOwner = null;
+              });
+            }
+          },
+          onSignOut: _lock,
+        ),
+      ]);
+    }
     final jobsEpoch = _jobsViewEpoch;
     final saved = session.authorityNotice.savedAt?.toLocal();
     final labels = MaterialLocalizations.of(context);
@@ -1128,6 +1191,19 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
           const Text(
             'Additional user capacity reached. Select a user on the retained peer page to provision them.',
           ),
+        OutlinedButton(
+          key: const Key('company-checkpoint-open'),
+          onPressed: _busy || _managementPending
+              ? null
+              : () {
+                  if (!session.isValid || !identical(session, _session)) return;
+                  setState(() {
+                    _error = null;
+                    _checkpointOwner = session;
+                  });
+                },
+          child: const Text('Manage recovery package'),
+        ),
       ],
       FilledButton(
         key: const Key('company-signout'),
