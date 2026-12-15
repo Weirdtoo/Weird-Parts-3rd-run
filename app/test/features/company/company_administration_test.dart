@@ -238,10 +238,37 @@ void main() {
         throwsA(isA<CompanyBootstrapRefusal>()),
       );
       final retry = await arm();
+      final retryProof = await confirm(retry, request);
+      // The first grant read is the replay decision. The second must be a
+      // fresh release decision after that writer has finished. Both account
+      // slots must be re-read under that same second writer.
+      var grantReads = 0;
+      var leftWriter = false;
+      final checkedAccounts = <String>{};
+      f.aStore.onRead = (name) {
+        final underWriter = f.aDb.hasCallerTransaction;
+        if (grantReads == 1 && !underWriter) leftWriter = true;
+        if (name == adminSlot) {
+          grantReads++;
+          expect(underWriter, isTrue);
+        }
+        if (grantReads == 2 &&
+            name.startsWith('${f.a.namespace}.company-user-')) {
+          expect(underWriter, isTrue);
+          checkedAccounts.add(name);
+        }
+      };
       final receipt = await a.executeDelegatedDisable(
         window: retry,
-        confirmation: await confirm(retry, request),
+        confirmation: retryProof,
       );
+      f.aStore.onRead = null;
+      expect(leftWriter, isTrue);
+      expect(grantReads, 2);
+      expect(checkedAccounts, {
+        companyUserNamespace(f.a.namespace),
+        targetSlot,
+      });
       expect(receipt.proofBytes, utf8.decode(snapshot[adminSlot]!.bytes));
       expectJoinProtectedUnchanged(f.aStore, snapshot);
     }, timeout: const Timeout(Duration(minutes: 3)));
