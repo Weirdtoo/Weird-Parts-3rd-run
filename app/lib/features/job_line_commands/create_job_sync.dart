@@ -391,7 +391,10 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
     if (current != row) {
       throw const JobLineRefusal('saved incoming create changed');
     }
-    final intent = _incomingIntent(row);
+    final intent = _incomingIntent(
+      row,
+      await _savedReceiptStore(row.receiptBytes),
+    );
     await validateIncomingCreateJobCommit(_db, intent);
     await verifyIncomingCreateJobReceipt(
       row.receiptBytes,
@@ -400,17 +403,18 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
     );
   }
 
-  CompanyCommandIntent _incomingIntent(CompanyJob row) => CompanyCommandIntent(
-    family: CompanyCommandFamily.jobCreateIncoming,
-    receiptKey: row.receiptKey,
-    operationCommitment: row.operationCommitment,
-    commandCommitment: row.commandCommitment,
-    storeGeneration: _installation.receivingStoreGeneration!.value,
-    companyId: row.companyId,
-    lineId: row.jobId,
-    originGeneration: row.originGeneration,
-    requestId: row.requestId,
-  );
+  CompanyCommandIntent _incomingIntent(CompanyJob row, String store) =>
+      CompanyCommandIntent(
+        family: CompanyCommandFamily.jobCreateIncoming,
+        receiptKey: row.receiptKey,
+        operationCommitment: row.operationCommitment,
+        commandCommitment: row.commandCommitment,
+        storeGeneration: store,
+        companyId: row.companyId,
+        lineId: row.jobId,
+        originGeneration: row.originGeneration,
+        requestId: row.requestId,
+      );
 
   Future<List<CompanyJob>> syncHoldings({
     required CompanySession ownerSession,
@@ -587,7 +591,7 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
           );
           intent = await _installation.beginCompanyCommand(
             _db,
-            _incomingIntent(row),
+            _incomingIntent(row, store),
             expectedTrust: verified._trust,
             expectedFloors: verified._floors,
           );

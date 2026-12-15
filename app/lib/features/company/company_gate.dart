@@ -12,10 +12,13 @@ import '../installation/installation_security.dart';
 import '../shell/home_shell.dart';
 import '../nearby/nearby_controller.dart';
 import 'company_bootstrap.dart';
+import 'company_business_panel.dart';
 import 'company_checkpoint_panel.dart';
 import 'company_jobs_panel.dart';
 import 'company_join_page.dart';
 import '../job_line_commands/job_line_commands.dart';
+
+enum _OwnerPanel { recovery, business }
 
 /// Replaces the legacy navigator root once this store has company authority.
 /// The company workspace deliberately has no legacy business writer routes.
@@ -27,6 +30,7 @@ class CompanyBootstrapGate extends StatefulWidget {
     this.supportDirectory,
     this.pickRecoveryPath,
     this.pickSourcePath,
+    this.businessPicker = const CompanyBusinessPicker(),
     this.createJoinController,
     super.key,
   });
@@ -37,6 +41,7 @@ class CompanyBootstrapGate extends StatefulWidget {
   final Directory? supportDirectory;
   final Future<String?> Function()? pickRecoveryPath;
   final Future<String?> Function()? pickSourcePath;
+  final CompanyBusinessPicker businessPicker;
   final NearbyController Function(String encounterAlias)? createJoinController;
 
   @override
@@ -52,7 +57,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
   final _passphraseConfirmation = TextEditingController();
   final _sourcePassphrase = TextEditingController();
   final _expectedCheckpoint = TextEditingController();
-  OwnerSession? _checkpointOwner;
+  ({OwnerSession owner, _OwnerPanel panel})? _ownerPanel;
   CompanyBootstrapStatus? _status;
   CompanySession? _session;
   List<CompanyUserChoice> _users = const [];
@@ -179,12 +184,26 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     if (mounted) {
       setState(() {
         _session = null;
-        _checkpointOwner = null;
+        _ownerPanel = null;
         _jobsInitialLoadFinished = false;
       });
     }
     await _enrollment.signOut();
     if (mounted) await _load();
+  }
+
+  void _selectPanel(OwnerSession owner, _OwnerPanel? panel) {
+    if (!mounted ||
+        !owner.identity.isAuthorityOwner ||
+        !identical(owner, _session) ||
+        !identical(owner, _enrollment.currentSession)) {
+      return;
+    }
+    setState(() {
+      _error = null;
+      _jobsInitialLoadFinished = false;
+      _ownerPanel = panel == null ? null : (owner: owner, panel: panel);
+    });
   }
 
   Future<void> _joinNearby({bool reconnect = false}) async {
@@ -956,7 +975,21 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     final identity = session.identity;
     if (session is OwnerSession &&
         identity.isAuthorityOwner &&
-        identical(_checkpointOwner, session)) {
+        identical(_ownerPanel?.owner, session)) {
+      if (_ownerPanel!.panel == _OwnerPanel.business) {
+        return _frame('Company photo and backups', [
+          CompanyBusinessPanel(
+            key: ObjectKey(session),
+            enrollment: _enrollment,
+            owner: session,
+            picker: widget.businessPicker,
+            onClose: () => _selectPanel(session, null),
+            onSignOut: () {
+              if (identical(_session, session)) unawaited(_lock());
+            },
+          ),
+        ]);
+      }
       return _frame('Authority recovery', [
         CompanyCheckpointPanel(
           key: ObjectKey(session),
@@ -964,14 +997,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
           owner: session,
           pickSource: _pickSource,
           pickDestination: _pickDestination,
-          onClose: () {
-            if (mounted && identical(_session, session)) {
-              setState(() {
-                _jobsInitialLoadFinished = false;
-                _checkpointOwner = null;
-              });
-            }
-          },
+          onClose: () => _selectPanel(session, null),
           onSignOut: _lock,
         ),
       ]);
@@ -1195,14 +1221,15 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
           key: const Key('company-checkpoint-open'),
           onPressed: _busy || _managementPending
               ? null
-              : () {
-                  if (!session.isValid || !identical(session, _session)) return;
-                  setState(() {
-                    _error = null;
-                    _checkpointOwner = session;
-                  });
-                },
+              : () => _selectPanel(session, _OwnerPanel.recovery),
           child: const Text('Manage recovery package'),
+        ),
+        OutlinedButton(
+          key: const Key('company-business-open'),
+          onPressed: _busy || _managementPending
+              ? null
+              : () => _selectPanel(session, _OwnerPanel.business),
+          child: const Text('Company photo and backups'),
         ),
       ],
       FilledButton(

@@ -8,33 +8,57 @@ void main() {
   final codec = BackupCodec(iterations: 1000);
 
   BackupPayload sample() => BackupPayload(
-        createdAt: DateTime.utc(2026, 9, 13, 20, 15),
-        sourceDeviceId: 'dev-source-1',
-        sqliteBytes: Uint8List.fromList([1, 2, 3, 4, 5]),
-        photos: {
-          'part-a-1.jpg': Uint8List.fromList([0xFF, 0xD8, 0x01]),
-        },
-      );
+    createdAt: DateTime.utc(2026, 9, 13, 20, 15),
+    sourceDeviceId: 'dev-source-1',
+    sqliteBytes: Uint8List.fromList([1, 2, 3, 4, 5]),
+    photos: {
+      'part-a-1.jpg': Uint8List.fromList([0xFF, 0xD8, 0x01]),
+    },
+  );
 
-  test('round-trip encrypt and decrypt restores sqlite, photos, meta', () async {
-    final payload = sample();
-    final file = await codec.encrypt(payload, 'secret-pass');
-    final header = BackupCodec.peekHeader(file);
-    expect(header.sourceDeviceId, 'dev-source-1');
-    expect(header.createdAt, DateTime.utc(2026, 9, 13, 20, 15));
+  test(
+    'round-trip encrypt and decrypt restores sqlite, photos, meta',
+    () async {
+      final payload = sample();
+      final file = await codec.encrypt(payload, 'secret-pass');
+      final header = BackupCodec.peekHeader(file);
+      expect(header.sourceDeviceId, 'dev-source-1');
+      expect(header.createdAt, DateTime.utc(2026, 9, 13, 20, 15));
 
-    final back = await codec.decrypt(file, 'secret-pass');
-    expect(back.sourceDeviceId, payload.sourceDeviceId);
-    expect(back.createdAt, payload.createdAt);
-    expect(back.sqliteBytes, payload.sqliteBytes);
-    expect(back.photos.keys, ['part-a-1.jpg']);
-    expect(back.photos['part-a-1.jpg'], payload.photos['part-a-1.jpg']);
-  });
+      final back = await codec.decrypt(file, 'secret-pass');
+      expect(back.sourceDeviceId, payload.sourceDeviceId);
+      expect(back.createdAt, payload.createdAt);
+      expect(back.sqliteBytes, payload.sqliteBytes);
+      expect(back.photos.keys, ['part-a-1.jpg']);
+      expect(back.photos['part-a-1.jpg'], payload.photos['part-a-1.jpg']);
+    },
+  );
 
   test('wrong password fails', () async {
     final file = await codec.encrypt(sample(), 'secret-pass');
     await expectLater(
       codec.decrypt(file, 'wrong'),
+      throwsA(isA<BackupFormatException>()),
+    );
+  });
+
+  test('rejects bytes beyond the authenticated archive', () async {
+    final file = await codec.encrypt(sample(), 'secret-pass');
+    await expectLater(
+      codec.decrypt(Uint8List.fromList([...file, 1]), 'secret-pass'),
+      throwsA(isA<BackupFormatException>()),
+    );
+  });
+
+  test('duplicate photo entries cannot silently replace a previous asset', () {
+    final payload = sample();
+    final packed = packPayload(payload);
+    final photo = payload.photos.entries.single;
+    final recordSize = 8 + utf8.encode(photo.key).length + photo.value.length;
+    final duplicate = packed.sublist(packed.length - recordSize);
+    duplicate.last ^= 1;
+    expect(
+      () => unpackPayload(Uint8List.fromList([...packed, ...duplicate])),
       throwsA(isA<BackupFormatException>()),
     );
   });

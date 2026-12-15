@@ -509,6 +509,12 @@ extension CompanyUsers on CompanyEnrollment {
     final user = await _checkUserAccount(account, requireActive: false);
     final outgoing = account.values['o'];
     final disable = account.disable;
+    final pastStore = await _historicalUserStore(
+      installation,
+      db,
+      account.values['r'],
+    );
+    final currentReceipt = account.values['r'] != null && pastStore == null;
     if (peer != null && !account.isDisabled) {
       await _requireUserPeer(peer);
       final matches = (await _initialAuthorizations())
@@ -557,12 +563,13 @@ extension CompanyUsers on CompanyEnrollment {
           outgoing[2] == peer.deviceId &&
           account.values['r'] != null) {
         await _joinVerify(
-          await _userReceiptBody(account),
+          await _userReceiptBody(account, historicalStore: pastStore),
           account.values['r'],
           outgoing[5],
           'wiredpart.company.user.provision.receipt@1:',
         );
-        if (_securityCanonical(outgoing.skip(2).toList()) == knownRecipient &&
+        if (pastStore == null &&
+            _securityCanonical(outgoing.skip(2).toList()) == knownRecipient &&
             knownSource == _securityCanonical(await _lifecycleLocalBinding())) {
           confirmed = true;
         } else {
@@ -576,7 +583,7 @@ extension CompanyUsers on CompanyEnrollment {
         peer.deviceId,
         confirmed,
         historical: historical && !confirmed,
-        policyDelivered: account.isCurrentState && account.values['r'] != null,
+        policyDelivered: account.isCurrentState && currentReceipt,
       );
     }
     if (account.isCurrentState && !account.isDisabled) {
@@ -584,7 +591,8 @@ extension CompanyUsers on CompanyEnrollment {
         userId,
         outgoing is List ? outgoing[2] as String : null,
         false,
-        policyDelivered: account.values['r'] != null,
+        historical: pastStore != null,
+        policyDelivered: currentReceipt,
       );
     }
     return CompanyUserProvisionStatus._(
@@ -592,7 +600,12 @@ extension CompanyUsers on CompanyEnrollment {
       disable != null
           ? (disable.target?[1] as String?)
           : (outgoing is List ? outgoing[2] as String : null),
-      disable != null ? disable.receipt != null : account.values['r'] != null,
+      disable != null
+          ? disable.receipt != null &&
+                await _historicalUserStore(installation, db, disable.receipt) ==
+                    null
+          : currentReceipt,
+      historical: pastStore != null,
       disabled: account.isDisabled,
     );
   }
@@ -1116,7 +1129,10 @@ extension CompanyUsers on CompanyEnrollment {
     });
   }
 
-  Future<Map<String, Object?>> _userReceiptBody(_UserAccount account) async {
+  Future<Map<String, Object?>> _userReceiptBody(
+    _UserAccount account, {
+    String? historicalStore,
+  }) async {
     final transfer = account.values['o'] as List;
     final local = await resolveCompanyMembership(
       db: db,
@@ -1124,7 +1140,7 @@ extension CompanyUsers on CompanyEnrollment {
     );
     final localBinding = _userPeerBinding(
       local,
-      installation.receivingStoreGeneration!.value,
+      historicalStore ?? installation.receivingStoreGeneration!.value,
     );
     final remote = transfer.sublist(2);
     return {
@@ -1584,7 +1600,7 @@ extension CompanyUsers on CompanyEnrollment {
     installation.identity!.id.value,
     installation.identity!.generation.value,
     base64Encode(installation.identity!.publicKey),
-    installation.receivingStoreGeneration!.value,
+    installation._record!.enrollmentStore,
   ];
 
   Future<ResolvedCompanyUserAuthority> _checkUserAccount(
@@ -1657,7 +1673,9 @@ extension CompanyUsers on CompanyEnrollment {
     _UserAccount next, {
     required Future<void> Function() requireCurrent,
   }) async {
-    if ((await _readCustody())?.isMember == true && !db.hasCallerTransaction) {
+    // Receipt publication and the restore fence must share the same writer
+    // on the issuer as well as the member. Recheck the caller inside it.
+    if (!db.hasCallerTransaction) {
       return _policyWriter(
         () => _writeUserAccount(next, requireCurrent: requireCurrent),
       );
@@ -1692,7 +1710,7 @@ extension CompanyUsers on CompanyEnrollment {
       installation.namespace,
       slot: next.slot,
     );
-    if (db.hasCallerTransaction) await _requireUnfenced();
+    await _requireUnfenced();
     await requireCurrent();
     try {
       await installation.store.compareAndSwapState(
@@ -1904,6 +1922,7 @@ extension CompanyUsers on CompanyEnrollment {
   }
 
   Future<CompanySession> signInUser(String userId, String pin) async {
+    final submittedStore = installation.receivingStoreGeneration?.value;
     final releasing = signOut();
     final epoch = _authenticationEpoch;
     await releasing;
@@ -1911,12 +1930,13 @@ extension CompanyUsers on CompanyEnrollment {
     if (epoch != _authenticationEpoch) {
       throw const CompanyBootstrapRefusal('User sign-in was cancelled');
     }
-    if (custody?.user == userId) return signIn(pin);
+    if (custody?.user == userId) return _signInOwner(pin, submittedStore);
     var account = await _readUserAccount(userId: userId);
     if (account == null) {
       throw const CompanyBootstrapRefusal('User is not available locally');
     }
     final user = await _checkUserAccount(account);
+    if (!_businessSessionLive(installation, submittedStore)) _businessRefusal();
     if (user.user['id'] != userId ||
         account.attempts == 0 ||
         account.values['p'] == null) {
@@ -1965,7 +1985,9 @@ extension CompanyUsers on CompanyEnrollment {
         'User lifecycle changed during sign-in',
       );
     }
-    if (epoch != _authenticationEpoch) {
+    await _checkLoginGeneration(installation, submittedStore);
+    if (epoch != _authenticationEpoch ||
+        !_businessSessionLive(installation, submittedStore)) {
       throw const CompanyBootstrapRefusal('User sign-in was cancelled');
     }
     final trust = installation._record!.companyTrust!;

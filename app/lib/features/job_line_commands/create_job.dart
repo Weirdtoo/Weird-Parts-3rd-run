@@ -861,13 +861,39 @@ class CompanyJobCommands {
     return _verifyRecord(row);
   }
 
+  // A restored operation keeps its original sealed receipt. Only exact
+  // journaled bytes can use a prior store for local history verification.
+  // Pending commits and live peer acknowledgments still require today's store.
+  Future<String> _savedReceiptStore(String bytes) async {
+    if (bytes.length > kJobLineReceiptMaximumBytes) {
+      throw const JobLineRefusal('receipt exceeds byte limit');
+    }
+    final String generation;
+    try {
+      generation = _string(_object(jsonDecode(bytes)), 'store');
+    } on FormatException {
+      throw const JobLineRefusal('invalid saved receipt');
+    }
+    final current = _installation.receivingStoreGeneration;
+    if (current == null ||
+        generation != current.value &&
+            !await _installation.admitsHistoricalBusinessReceipt(
+              _db,
+              generation,
+              bytes,
+            )) {
+      throw const JobLineRefusal('receipt store is not in restored history');
+    }
+    return generation;
+  }
+
   Future<JobLineCommandReceipt> _verifyRecord(CompanyJob row) async {
     final intent = CompanyCommandIntent(
       family: CompanyCommandFamily.jobCreate,
       receiptKey: row.receiptKey,
       operationCommitment: row.operationCommitment,
       commandCommitment: row.commandCommitment,
-      storeGeneration: _installation.receivingStoreGeneration!.value,
+      storeGeneration: await _savedReceiptStore(row.receiptBytes),
       companyId: row.companyId,
       lineId: row.jobId,
       originGeneration: row.originGeneration,

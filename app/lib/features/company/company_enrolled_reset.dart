@@ -61,6 +61,7 @@ _InstallationRecord _withFloors(
     record.storeGeneration,
     floors,
     companyTrust: record.companyTrust,
+    business: record.business,
     storePathFingerprint: record.storePathFingerprint,
   );
 }

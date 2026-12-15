@@ -1006,7 +1006,7 @@ extension CompanyJobLifecycleCommands on CompanyJobCommands {
     }
     final intent = _lifecycleIntent(
       row,
-      _installation.receivingStoreGeneration!.value,
+      await _savedReceiptStore(row.receiptBytes),
     );
     await validateJobLifecycleCommit(_db, intent);
     await verifyJobLifecycleReceipt(

@@ -147,7 +147,8 @@ _SplitFile _splitFile(Uint8List fileBytes) {
     if (offset + 4 > fileBytes.length) {
       throw const BackupFormatException('Truncated backup');
     }
-    final n = (fileBytes[offset] << 24) |
+    final n =
+        (fileBytes[offset] << 24) |
         (fileBytes[offset + 1] << 16) |
         (fileBytes[offset + 2] << 8) |
         fileBytes[offset + 3];
@@ -167,6 +168,9 @@ _SplitFile _splitFile(Uint8List fileBytes) {
   final header = readExact(readU32());
   final cipher = readExact(readU32());
   final mac = readExact(readU32());
+  if (offset != fileBytes.length) {
+    throw const BackupFormatException('Unexpected trailing backup data');
+  }
   return _SplitFile(headerBytes: header, cipher: cipher, mac: mac);
 }
 
@@ -244,7 +248,8 @@ BackupPayload unpackPayload(Uint8List plain) {
     if (offset + 4 > plain.length) {
       throw const BackupFormatException('Damaged backup payload');
     }
-    final n = (plain[offset] << 24) |
+    final n =
+        (plain[offset] << 24) |
         (plain[offset + 1] << 16) |
         (plain[offset + 2] << 8) |
         plain[offset + 3];
@@ -277,7 +282,7 @@ BackupPayload unpackPayload(Uint8List plain) {
   final photos = <String, Uint8List>{};
   while (offset < plain.length) {
     final name = utf8.decode(readExact(readU32()));
-    if (!_safePhotoName(name)) {
+    if (!_safePhotoName(name) || photos.containsKey(name)) {
       throw BackupFormatException('Unsafe photo name: $name');
     }
     photos[name] = readExact(readU32());
@@ -307,11 +312,7 @@ Uint8List _randomBytes(int n) {
   return Uint8List.fromList(List<int>.generate(n, (_) => r.nextInt(256)));
 }
 
-Future<SecretKey> _deriveKey(
-  String password,
-  Uint8List salt,
-  int iterations,
-) {
+Future<SecretKey> _deriveKey(String password, Uint8List salt, int iterations) {
   final kdf = Pbkdf2(
     macAlgorithm: Hmac.sha256(),
     iterations: iterations,

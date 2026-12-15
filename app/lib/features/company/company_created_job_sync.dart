@@ -793,7 +793,9 @@ final class CompanyCreatedJobSync {
           .putIfAbsent(entry.value['job'] as String, () => {})
           .add(entry.key);
     }
-    final confirmed = <String, Map<String, Set<String>>>{};
+    // An interrupted exchange may leave valid ACKs from either side of a
+    // restore. Only a single receiving store can confirm a complete Job.
+    final confirmed = <String, Map<(String, String), Set<String>>>{};
     for (final kind in [
       null,
       if (!creationOnly) ...[
@@ -855,7 +857,7 @@ final class CompanyCreatedJobSync {
         );
         confirmed
             .putIfAbsent(descriptor['job'] as String, () => {})
-            .putIfAbsent(peer, () => {})
+            .putIfAbsent((peer, body['store'] as String), () => {})
             .add(key);
       }
     }

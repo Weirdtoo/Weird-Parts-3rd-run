@@ -1047,7 +1047,7 @@ extension CompanyJobDetailsCommands on CompanyJobCommands {
     }
     final intent = _detailsIntent(
       row,
-      _installation.receivingStoreGeneration!.value,
+      await _savedReceiptStore(row.receiptBytes),
     );
     await validateJobDetailsCommit(_db, intent);
     await verifyJobDetailsReceipt(

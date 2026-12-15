@@ -537,6 +537,21 @@ final class _NameReceiptAdmission extends VerifiedCompanyReceiptAdmission {
 }
 
 extension CompanyJobNameCommands on CompanyJobCommands {
+  /// Validate the complete signed graph inside the archive writer. No Job
+  /// values leave this transaction and the caller must still own the session.
+  Future<int> verifyBusinessProjection(OwnerSession owner) async {
+    if (!_db.hasCallerTransaction || !owner.identity.isAuthorityOwner) {
+      throw const JobLineRefusal('Business archive writer required');
+    }
+    await requireJobRead(owner, CompanyJobRead.history);
+    final verified = await _projectJobs<bool>(
+      owner.identity,
+      (job, digest, names, lifecycle, details) => true,
+    );
+    await requireJobRead(owner, CompanyJobRead.history);
+    return verified.length;
+  }
+
   Future<JobNameCommandReceipt> renameJob(
     RenameJob command, {
     required OwnerSession ownerSession,
@@ -777,10 +792,7 @@ extension CompanyJobNameCommands on CompanyJobCommands {
     if (current != row) {
       throw const JobLineRefusal('Saved name history changed');
     }
-    final intent = _nameIntent(
-      row,
-      _installation.receivingStoreGeneration!.value,
-    );
+    final intent = _nameIntent(row, await _savedReceiptStore(row.receiptBytes));
     await validateJobNameCommit(_db, intent);
     await verifyJobNameReceipt(
       row.receiptBytes,
