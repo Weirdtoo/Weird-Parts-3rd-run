@@ -139,7 +139,6 @@ final class _ReviewHistory {
     final db = enrollment.db;
     final head = _commitment!;
     final next = custody.change({'jobReview': head});
-    final bytes = next.encode();
     if (!next.isMember) {
       // Leave room for the largest existing issuer enrollment reservation.
       final hash = '0' * 64;
@@ -165,22 +164,8 @@ final class _ReviewHistory {
     if (await _sqlHead(db) != head || !mapEquals(entries, await _read(db))) {
       _invalidReview('Could not verify Job review publication');
     }
-    final revision = const Uuid().v4();
-    final store = enrollment.installation.store;
     await authorize();
-    try {
-      await store.compareAndSwapState(
-        enrollment._namespace,
-        expectedRevision: custody.revision,
-        nextRevision: revision,
-        bytes: bytes,
-      );
-    } catch (_) {
-      final current = await store.readState(enrollment._namespace);
-      if (current?.revision != revision || !listEquals(bytes, current?.bytes)) {
-        rethrow;
-      }
-    }
+    await enrollment._writeCustody(next, confirmLostReply: true);
   }
 
   Future<void> verifyCommitted() => enrollment.db.transaction(() async {

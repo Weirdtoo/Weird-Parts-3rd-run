@@ -15,7 +15,6 @@ import 'package:wired_parts/features/installation/installation_security.dart';
 import 'company_join_test.dart'
     show
         JoinFixture,
-        ReviewPublicationFault,
         expectJoinProtectedUnchanged,
         signInJoinOwner,
         sqlSnapshot;
@@ -79,18 +78,25 @@ void main() {
     final initial = Map.of(store.states);
     expect(_head(f), isNull);
 
-    store.nextReviewFault = ReviewPublicationFault.beforeWrite;
-    await expectLater(
-      publish(issuer),
-      throwsA(same(ReviewPublicationFault.beforeWrite)),
-    );
-    expect(store.nextReviewFault, isNull);
+    final slot = companyCustodyNamespace(f.a.namespace);
+    final refusal = StateError('Publication refused before storage');
+    store.beforeWrite = (namespace) {
+      if (namespace != slot) return;
+      store.beforeWrite = null;
+      throw refusal;
+    };
+    await expectLater(publish(issuer), throwsA(same(refusal)));
+    expect(store.beforeWrite, isNull);
     expectJoinProtectedUnchanged(store, initial);
     expect(await sqlSnapshot(f.aDb), original);
 
-    store.nextReviewFault = ReviewPublicationFault.lostReply;
+    store.afterWrite = (namespace) {
+      if (namespace != slot) return;
+      store.afterWrite = null;
+      throw StateError('Lost the protected publication reply');
+    };
     final proof = await publish(issuer);
-    expect(store.nextReviewFault, isNull);
+    expect(store.afterWrite, isNull);
     final committed = _head(f);
     expect(committed, isNotNull);
     final evidence = await sqlSnapshot(f.aDb);

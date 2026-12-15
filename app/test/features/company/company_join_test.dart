@@ -133,8 +133,6 @@ String canonicalJoinTest(Object? value) {
 
 enum JoinStoreCapacityFault { issuerReservation, recipientReservation }
 
-enum ReviewPublicationFault implements Exception { beforeWrite, lostReply }
-
 final class TestProtectedStoreCapacityRefusal implements Exception {
   const TestProtectedStoreCapacityRefusal();
 }
@@ -144,10 +142,11 @@ final class JoinActivationStore
   final delegate = JobTestStore();
   Map<String, ProtectedInstallationState> get states => delegate.states;
   JoinStoreCapacityFault? refuseNextCapacityAt;
-  ReviewPublicationFault? nextReviewFault;
   int capacityRefusalCount = 0;
   void Function(String namespace)? onRead;
   Future<void>? Function(String namespace)? beforeRead;
+  void Function(String namespace)? beforeWrite;
+  void Function(String namespace)? afterWrite;
   @override
   Future<ProtectedInstallationState?> readState(String namespace) {
     onRead?.call(namespace);
@@ -173,6 +172,7 @@ final class JoinActivationStore
     required Uint8List bytes,
   }) async {
     if (bytes.length > maximumBytes) maximumBytes = bytes.length;
+    beforeWrite?.call(namespace);
     final after = jsonDecode(utf8.decode(bytes)) as Map;
     final issuerEnrollment = after['enrollment'];
     final recipientActivation = after['activation'];
@@ -192,18 +192,6 @@ final class JoinActivationStore
       throw const TestProtectedStoreCapacityRefusal();
     }
     final prior = states[namespace];
-    final reviewFault = nextReviewFault;
-    final changingReview =
-        reviewFault != null &&
-        namespace.endsWith('.company-custody') &&
-        prior != null &&
-        after['jobReview'] is String &&
-        after['jobReview'] !=
-            (jsonDecode(utf8.decode(prior.bytes)) as Map)['jobReview'];
-    if (changingReview && reviewFault == ReviewPublicationFault.beforeWrite) {
-      nextReviewFault = null;
-      throw ReviewPublicationFault.beforeWrite;
-    }
     final wasUnjoined =
         prior != null &&
         (jsonDecode(utf8.decode(prior.bytes)) as Map)['companyTrust'] == null;
@@ -213,10 +201,7 @@ final class JoinActivationStore
       nextRevision: nextRevision,
       bytes: bytes,
     );
-    if (changingReview && reviewFault == ReviewPublicationFault.lostReply) {
-      nextReviewFault = null;
-      throw ReviewPublicationFault.lostReply;
-    }
+    afterWrite?.call(namespace);
     if (loseNextPeerIntroductionReply && namespace.contains('.peer-intro-')) {
       loseNextPeerIntroductionReply = false;
       throw StateError('Lost protected peer introduction CAS response');
