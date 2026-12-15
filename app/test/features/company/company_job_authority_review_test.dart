@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -30,6 +31,152 @@ Future<String> _provision(JoinFixture f) async {
 }
 
 void main() {
+  test(
+    'disable winning during inclusion rolls back the pending proof',
+    () async {
+      final f = await JoinFixture.create(allowOwnerAdditions: true);
+      final issuer = f.aEnrollment;
+      final user = await _provision(f);
+      await issuer.signInUser(user, '0123');
+      final job = await disableJob(issuer, 'Disable wins');
+      final owner = await issuer.signIn('1234');
+      final request = _ids.v4();
+
+      // Independent SQLite connection and authenticated service, same installation.
+      final second = AppDatabase.forTesting(
+        NativeDatabase(File('${f.root.path}/a.sqlite')),
+      );
+      try {
+        final security = InstallationSecurity(
+          store: f.aStore,
+          namespace: f.a.namespace,
+        );
+        await security.start(second);
+        final other = CompanyEnrollment(installation: security, db: second);
+        final admin = await other.signIn('1234');
+        final signing = Completer<void>();
+        final resume = Completer<void>();
+        var userReads = 0;
+        f.aStore.beforeRead = (namespace) {
+          if (namespace != companyUserNamespace(f.a.namespace) ||
+              ++userReads != 2) {
+            return null;
+          }
+          f.aStore.beforeRead = null;
+          signing.complete();
+          return resume.future;
+        };
+        final refused = expectLater(
+          issuer.attestJobAtCutoff(
+            owner: owner,
+            jobId: job,
+            disableRequest: request,
+          ),
+          throwsA(isA<CompanyBootstrapRefusal>()),
+        );
+        try {
+          await signing.future.timeout(const Duration(seconds: 20));
+          await other.disableRestrictedUser(
+            owner: admin,
+            userId: user,
+            requestId: request,
+          );
+        } finally {
+          f.aStore.beforeRead = null;
+          resume.complete();
+          await refused;
+        }
+        final review = await issuer.jobAuthorityReview(
+          owner: owner,
+          jobId: job,
+        );
+        expect(review.decisions, isEmpty);
+        expect(review.status, JobReviewStatus.authorityReview);
+        expect(review.effectiveAuthorId, isNull);
+      } finally {
+        await second.close();
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test('a planned inclusion survives a lost reply and issuer restart but cannot cover another disable', () async {
+    final f = await JoinFixture.create(allowOwnerAdditions: true);
+    final user = await _provision(f);
+    final issuer = f.aEnrollment;
+    await issuer.signInUser(user, '0123');
+    final included = await disableJob(issuer, 'Explicit inclusion');
+    final pending = await disableJob(issuer, 'Different disable');
+    final owner = await issuer.signIn('1234');
+    final request = _ids.v4();
+    // Deliberately discard both responses. Only one intended disable matches.
+    await issuer.attestJobAtCutoff(
+      owner: owner,
+      jobId: included,
+      disableRequest: request,
+    );
+    await issuer.attestJobAtCutoff(
+      owner: owner,
+      jobId: pending,
+      disableRequest: _ids.v4(),
+    );
+    final before = await sqlSnapshot(f.aDb);
+    await issuer.attestJobAtCutoff(
+      owner: owner,
+      jobId: included,
+      disableRequest: request,
+    );
+    expect(await sqlSnapshot(f.aDb), before);
+    await issuer.signOut();
+    await f.closeIssuerAndCheckOwnerData();
+    final reopened = AppDatabase.forTesting(
+      NativeDatabase(File('${f.root.path}/a.sqlite')),
+    );
+    try {
+      final installation = InstallationSecurity(
+        store: f.aStore,
+        namespace: f.a.namespace,
+      );
+      await installation.start(reopened);
+      final fresh = CompanyEnrollment(installation: installation, db: reopened);
+      final admin = await fresh.signIn('1234');
+      expect(await sqlSnapshot(reopened), before);
+      await expectLater(
+        fresh.jobAuthorityReview(owner: admin, jobId: included),
+        throwsA(isA<CompanyBootstrapRefusal>()),
+      );
+      await fresh.disableRestrictedUser(
+        owner: admin,
+        userId: user,
+        requestId: request,
+      );
+      final accepted = await fresh.jobAuthorityReview(
+        owner: admin,
+        jobId: included,
+      );
+      expect(accepted.status, JobReviewStatus.includedAtCutoff);
+      expect(accepted.effectiveAuthorId, user);
+      expect(accepted.decisions, hasLength(1));
+      await expectLater(
+        fresh.decideJobReview(
+          owner: admin,
+          jobId: included,
+          action: JobReviewAction.adopt,
+        ),
+        throwsA(isA<CompanyBootstrapRefusal>()),
+      );
+      final unresolved = await fresh.jobAuthorityReview(
+        owner: admin,
+        jobId: pending,
+      );
+      expect(unresolved.decisions, isEmpty);
+      expect(unresolved.status, JobReviewStatus.authorityReview);
+      expect(unresolved.effectiveAuthorId, isNull);
+    } finally {
+      await reopened.close();
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
   test('the same signed Creates and disable converge in both orders across cold replay', () async {
     final f = await JoinFixture.create(allowOwnerAdditions: true);
     final user = await _provision(f);
@@ -167,15 +314,26 @@ void main() {
     }
 
     await deliver();
-    for (final id in ids) {
+    for (final id in [adopt, refuse]) {
       await compare(id, JobReviewStatus.authorityReview, null);
     }
+    expect(
+      (await a.jobAuthorityReview(owner: owner, jobId: include)).status,
+      JobReviewStatus.includedAtCutoff,
+    );
+    expect(
+      (await f.bEnrollment.jobAuthorityReview(
+        owner: f.bEnrollment.currentSession!,
+        jobId: include,
+      )).status,
+      JobReviewStatus.authorityReview,
+    );
     final attempts = (await f.bEnrollment.userLifecycleStatus(userId: user))!
         .attemptsRemaining;
     final beforeRestart = await sqlSnapshot(f.bDb);
     await f.reopenB();
     await f.bEnrollment.signIn('1234');
-    for (final id in ids) {
+    for (final id in [adopt, refuse]) {
       await compare(id, JobReviewStatus.authorityReview, null);
     }
     await deliver();
@@ -342,6 +500,14 @@ void main() {
       owner: f.owner,
       jobId: job,
       disableRequest: request,
+    );
+    // Model the earlier draft's detached proof. Move just the synthetic
+    // pending entry aside so the two independent signed facts can be supplied
+    // in opposite orders. This is not a completeness or rollback guarantee.
+    await f.aDb.customStatement(
+      "UPDATE app_settings SET key = 'test.detached.' || key "
+      "WHERE key GLOB 'company.job.review.inclusion.v1.*' AND value = ?",
+      [inclusion],
     );
     await a.disableRestrictedUser(
       owner: f.owner,

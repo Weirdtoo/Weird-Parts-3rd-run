@@ -3,6 +3,7 @@ part of '../installation/installation_security.dart';
 // These are evidence records. A recording receipt must never be sent as a
 // job.create.incoming ACK or added to the ordinary holdings inventory.
 const _reportPrefix = 'company.job.review.report.v1.';
+const _inclusionPrefix = 'company.job.review.inclusion.v1.';
 const _decisionPrefix = 'company.job.review.decision.v1.';
 const _recordDomain = 'wiredpart.job.review.record@1:';
 const _decisionDomain = 'wiredpart.job.review.decision@1:';
@@ -61,6 +62,10 @@ final class _JobReviewSubject {
   String get generation => common['generation'] as String;
   String get request => common['request'] as String;
   String get _prefix => '$_decisionPrefix$job.';
+  // Only an identical operation, authority, credential and planned terminal
+  // request can address this proof, before or after the protected transition.
+  String get inclusionKey =>
+      '$_inclusionPrefix${_joinDigest(statement('include', null))}';
 
   Map<String, Object?> statement(String action, String? reason) => {
     ...common,
@@ -397,7 +402,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
     });
   }
 
-  Future<List<String>> _proofs(_JobReviewSubject subject) async {
+  Future<Map<String, String>> _proofs(_JobReviewSubject subject) async {
     final records =
         await (db.select(db.appSettings)
               ..where(
@@ -408,15 +413,27 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
               ..orderBy([(row) => OrderingTerm.asc(row.key)])
               ..limit(4))
             .get();
-    // Deterministic statements: one inclusion and one decision. Conflicting
-    // signed decisions must never be resolved by the order of delivery.
-    if (records.length > 3) _invalidReview('Too many competing Job decisions');
+    final statements = <String, String>{};
+    final planned = await db.settingsDao.getSetting(subject.inclusionKey);
+    if (planned != null) {
+      final key = await subject.verify(planned);
+      if (jsonDecode(planned)['body']['action'] != 'include') {
+        _invalidReview('Expected a signed inclusion');
+      }
+      statements[key] = planned;
+    }
     for (final row in records) {
       if (row.key != await subject.verify(row.value)) {
         _invalidReview('Job review history differs');
       }
+      statements[row.key] = row.value;
     }
-    return List.unmodifiable(records.map((row) => row.value));
+    // Sort by the signed statement, regardless of which side issued it.
+    if (statements.length > 3) {
+      _invalidReview('Too many competing Job decisions');
+    }
+    final keys = statements.keys.toList()..sort();
+    return {for (final key in keys) key: statements[key]!};
   }
 
   Future<void> _appendProof(
@@ -426,7 +443,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   }) async {
     final key = await subject.verify(proof);
     final prior = await _proofs(subject);
-    if (await db.settingsDao.getSetting(key) != null) return;
+    if (prior.containsKey(key)) return;
     if ((local && prior.isNotEmpty) || prior.length >= 3) {
       _invalidReview('Job review already decided');
     }
@@ -442,7 +459,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
     (subject) async => JobAuthorityReview._(
       subject.operation,
       subject.disablement!,
-      await _proofs(subject),
+      List.unmodifiable((await _proofs(subject)).values),
     ),
   );
 
@@ -464,6 +481,23 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
         'signature': await _signReview(body, _cutoffDomain, custody.rootSeed),
       });
       await subject.verify(proof);
+      final key = subject.inclusionKey;
+      final existing = await db.settingsDao.getSetting(key);
+      if (existing == null) {
+        final count = await db
+            .customSelect(
+              'SELECT count(*) AS n FROM app_settings WHERE key GLOB ?',
+              variables: [Variable('$_inclusionPrefix*')],
+            )
+            .getSingle();
+        if (count.read<int>('n') >= kCompanyJobListLimit) {
+          _invalidReview('Planned inclusion capacity reached');
+        }
+        await _insertReviewValue(key, proof);
+      }
+      if (await db.settingsDao.getSetting(key) != proof) {
+        _invalidReview('Saved Job inclusion differs');
+      }
       // Protected account writes use CAS independently of the SQLite lock.
       // Do not release a proof if this identity ceased to be active while signing.
       final current = await _reviewSubject(
