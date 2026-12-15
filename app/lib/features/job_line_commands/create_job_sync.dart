@@ -10,14 +10,23 @@ final class AppliedIncomingCreateJob extends IncomingCreateJobOutcome {
 }
 
 final class HeldIncomingCreateJob extends IncomingCreateJobOutcome {
-  const HeldIncomingCreateJob(
+  static const maximumBytes = _maximumBytes;
+
+  const HeldIncomingCreateJob._(
     this.jobId,
     this.userId,
     this.operationCommitment,
+    this._availability,
+    this._operation,
   );
   final String jobId;
   final String userId;
   final String operationCommitment;
+  final CompanyJobSyncAvailability _availability;
+  final String _operation;
+
+  bool authenticates(CompanyJobSyncAvailability availability, String bytes) =>
+      identical(availability, _availability) && bytes == _operation;
 }
 
 const kCreateJobCompactReceiptLimit = 4096;
@@ -328,10 +337,12 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
           }
         }
         await availability.requireCurrent();
-        return HeldIncomingCreateJob(
+        return HeldIncomingCreateJob._(
           operation.command.jobId,
           operation.body['user'] as String,
           operation.commitment,
+          availability,
+          operation.bytes,
         );
       }
       return AppliedIncomingCreateJob(
@@ -532,6 +543,11 @@ extension CompanyJobSyncCommands on CompanyJobCommands {
             availability.requireLive();
             return existing.receiptBytes;
           }
+          await enrollment.requireUnreservedCreate(
+            operation.command.jobId,
+            operation.body['generation'] as String,
+            operation.command.requestId,
+          );
           if (await (_db.select(_db.jobs)
                         ..where((t) => t.id.equals(operation.command.jobId)))
                       .getSingleOrNull() !=
