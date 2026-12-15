@@ -272,15 +272,20 @@ void main() {
         await CompanyJoin(enrollment: other).activationAcknowledgment(rc),
         ownerSession: f.owner,
       );
+      var journalInterruptions = 0;
       final abandon = EnrolledReset(
         issuer: run.issuer,
         retired: f.bEnrollment,
         destination: run.destination,
         afterStep: (step) async {
-          if (step == EnrolledResetStep.journal) await f.bEnrollment.signOut();
+          if (step == EnrolledResetStep.journal) {
+            journalInterruptions++;
+            await f.bEnrollment.signOut();
+          }
         },
       );
       await expectLater(abandon.fence(signedIn, issuerOwner: f.owner), refusal);
+      expect(journalInterruptions, 1);
       expect(f.aStore.states['${f.a.namespace}.reserve'], isNull);
       final owner = await signInJoinOwner(f.bEnrollment);
       final stop = StateError('refused fence');
@@ -297,6 +302,7 @@ void main() {
       // A second interruption between journal and reservation must leave
       // the first signed request usable for cancellation on cold restart.
       await expectLater(abandon.fence(owner, issuerOwner: f.owner), refusal);
+      expect(journalInterruptions, 2);
       expect(f.aStore.states['${f.a.namespace}.reserve']!.revision, draft);
       await f.reopenB();
       await run.reopenIssuer();
