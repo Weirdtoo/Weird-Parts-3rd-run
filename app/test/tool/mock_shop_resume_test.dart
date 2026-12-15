@@ -1,11 +1,19 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:sqlite3/sqlite3.dart' as raw;
 import 'package:uuid/uuid.dart';
+import 'package:wired_parts/core/new_id.dart';
 import 'package:wired_parts/data/app_database.dart';
+import 'package:wired_parts/features/catalog/catalog_repository.dart';
+import 'package:wired_parts/features/catalog/part_photo_store.dart';
+import 'package:wired_parts/features/company/company_store_markers.dart';
+import 'package:wired_parts/features/edit_drafts/edit_drafts.dart';
 import 'package:wired_parts/features/jobs/jobs_repository.dart';
+import 'package:wired_parts/features/warehouse/warehouse_repository.dart';
 
 import '../../tool/mock_shop/adapter.dart';
 import '../../tool/mock_shop/fixture.dart';
@@ -347,6 +355,210 @@ void main() {
     },
   );
 
+  test('Ponderosa keeps seven Jobs, quantities and Part photo through locked resume', () async {
+    final shop = await create();
+    final pin = ephemeralMockPin();
+    await shop.pin.setPin(pin);
+    expect(await shop.pin.unlock(pin), isTrue);
+    final db = shop.db;
+    final partId = fixture.nativeId('part', 'part-eaton-trbr20w-10-lw');
+    final catalog = CatalogRepository(db, shop.pin, shop.deviceId);
+    final photos = Directory('${shop.root.path}/part_photos');
+    final image = img.Image(width: 16, height: 12);
+    img.fill(image, color: img.ColorRgb8(35, 91, 197));
+    final bytes = img.encodePng(image);
+    Future<String> attach() =>
+        catalog.attachPhoto(partId: partId, bytes: bytes, root: photos);
+    shop.pin.lock();
+    final locked = await shop.publicBusinessDigest();
+    await expectLater(attach(), throwsStateError);
+    expect(await shop.publicBusinessDigest(), locked);
+    expect(await photos.exists(), isFalse);
+    expect(await shop.pin.unlock(pin), isTrue);
+    final path = await attach();
+    final expectedHash = sha256.convert(PartPhotoStore.compress(bytes));
+    Future<void> checkPhoto(MockLocalWorkspace profile) async {
+      final part = await profile.db.partsDao.getPart(partId);
+      expect(part!.photoPath, path);
+      final file = await const PartPhotoStore().resolveFile(path, root: photos);
+      expect(sha256.convert(await file.readAsBytes()), expectedHash);
+    }
+
+    await checkPhoto(shop);
+
+    final jobs = JobsRepository(db, shop.deviceId);
+    final lineId = fixture.nativeId('material', 'MAT-001-01');
+    final line = (await jobs.getJobLine(lineId))!;
+    expect(line.jobId, fixture.nativeId('job', 'JOB-001'));
+    final supplier = fixture.nativeId('supplier', 'home-depot');
+    await jobs.updateLine(
+      lineId: lineId,
+      partId: line.partId,
+      brandVersionId: line.brandVersionId,
+      customName: line.customName,
+      customNotes: line.customNotes,
+      neededQty: 5,
+      shopPullQty: 4,
+      uom: line.uom,
+      notes: line.notes,
+      splits: [(supplierId: supplier, qty: 1)],
+    );
+    final split = (await jobs.orderSplitsForLine(lineId)).single;
+    expect(split.supplierId, supplier);
+    expect(split.quantity, 1);
+    final before = await shop.publicBusinessDigest();
+    await shop.close();
+
+    final cold = await resume(profileFor[shop]!);
+    expect(cold.deviceId, shop.deviceId);
+    expect(cold.pin.isUnlocked, isFalse);
+    expect(await cold.publicBusinessDigest(), before);
+    expect(await cold.pin.unlock(pin), isTrue);
+    await checkPhoto(cold);
+    final restored = cold.db;
+    final allJobs = await restored.select(restored.jobs).get();
+    expect(
+      allJobs.map((j) => j.id),
+      unorderedEquals(
+        fixture.jobs.keys.map((key) => fixture.nativeId('job', key)),
+      ),
+    );
+    expect(allJobs.where((j) => j.status == 'active'), hasLength(5));
+    expect(allJobs.where((j) => j.status == 'archived'), hasLength(2));
+    final parts = await restored.select(restored.parts).get();
+    final styles = {
+      for (final row in await restored.select(restored.styles).get())
+        row.id: row.categoryId,
+    };
+    final types = {
+      for (final row in await restored.select(restored.types).get())
+        row.id: row.styleId,
+    };
+    expect(parts, hasLength(59));
+    for (final part in parts) {
+      expect(part.categoryId, isNotNull);
+      expect(part.styleId, isNotNull);
+      expect(part.typeId, isNotNull);
+      expect(styles[part.styleId], part.categoryId);
+      expect(types[part.typeId], part.styleId);
+    }
+    final materials = await restored.select(restored.jobLines).get();
+    expect(materials, hasLength(40));
+    final saved = materials.singleWhere((m) => m.id == lineId);
+    expect(
+      (saved.jobId, saved.partId, saved.brandVersionId, saved.uom),
+      (line.jobId, line.partId, line.brandVersionId, line.uom),
+    );
+    expect((saved.neededQty, saved.shopPullQty), (5, 4));
+    final restoredJobs = JobsRepository(restored, cold.deviceId);
+    expect(await restoredJobs.orderSplitsForLine(lineId), [split]);
+    expect(
+      await restored.customSelect('PRAGMA foreign_key_check').get(),
+      isEmpty,
+    );
+  });
+
+  test(
+    'Ponderosa resumes a pending second 12 as an absolute count once',
+    () async {
+      final shop = await create();
+      final id = profileFor[shop]!;
+      final pin = ephemeralMockPin();
+      await shop.pin.setPin(pin);
+      expect(await shop.pin.unlock(pin), isTrue);
+      final location = fixture.nativeId('location', 'LOC-SHOP');
+      final part = fixture.nativeId('part', 'part-eaton-trbr20w-10-lw');
+      WarehouseRepository inventory(MockLocalWorkspace w) =>
+          WarehouseRepository(w.db, w.pin, w.deviceId);
+      final repo = inventory(shop);
+      final seed = (await repo.latestCount(location, part))!;
+      expect(seed.quantity, 16);
+      final first = await repo.recordCount(
+        WarehouseCountDraft(
+          id: newId(),
+          locationId: location,
+          partId: part,
+          expectedPriorCountId: seed.id,
+          quantity: 12,
+          uom: seed.uom,
+          observedAt: fixture.asOf.add(const Duration(minutes: 1)),
+          note: 'First count',
+        ),
+      );
+      expect(first.quantity, 12);
+      expect(await repo.latestCount(location, part), first);
+      Future<EditOpening<WarehouseCountEditSession>> open(
+        MockLocalWorkspace w,
+      ) => EditDrafts(db: w.db, pin: w.pin, deviceId: w.deviceId)
+          .openWarehouseCount(
+            locationId: location,
+            partId: part,
+            uom: seed.uom,
+            expectedPriorCountId: first.id,
+          );
+      final edit =
+          (await open(shop) as FreshEdit<WarehouseCountEditSession>).session;
+      final observed = fixture.asOf.add(const Duration(minutes: 2));
+      edit.replace(
+        WarehouseCountInput(
+          quantityText: ' 12 ',
+          noteText: ' Recount after close ',
+          observedAt: observed,
+        ),
+      );
+      await edit.flush();
+      final reserved = edit.countId;
+      expect(reserved, isNot(first.id));
+      final before = await shop.publicBusinessDigest();
+      await shop.close();
+
+      final cold = await resume(id);
+      expect(cold.pin.isUnlocked, isFalse);
+      expect(await cold.publicBusinessDigest(), before);
+      expect(await cold.pin.unlock(pin), isTrue);
+      expect(await inventory(cold).loadCountHistory(location, part), [
+        first,
+        seed,
+      ]);
+      final resumed = await (await open(
+        cold,
+      ) as RecoverableEdit<WarehouseCountEditSession>).resume();
+      expect(resumed.countId, reserved);
+      expect(resumed.initial.quantityText, ' 12 ');
+      expect(resumed.initial.noteText, ' Recount after close ');
+      expect(resumed.initial.observedAt, observed);
+      final saved = await resumed.save();
+      final second = saved.count;
+      expect(second.id, reserved);
+      expect(second.priorCountId, first.id);
+      expect(second.quantity, 12);
+      expect(second.note, 'Recount after close');
+      expect(await inventory(cold).latestCount(location, part), second);
+      final after = await cold.publicBusinessDigest();
+      expect((await resumed.save()).count, second);
+      expect(await cold.publicBusinessDigest(), after);
+      await saved.acknowledge();
+      await cold.close();
+
+      final finalShop = await resume(id);
+      expect(finalShop.pin.isUnlocked, isFalse);
+      expect(await finalShop.publicBusinessDigest(), after);
+      final current = inventory(finalShop);
+      expect(await current.loadCountHistory(location, part), [
+        second,
+        first,
+        seed,
+      ]);
+      expect(await current.latestCount(location, part), second);
+      final stock = await current.loadLatestCounts(location);
+      expect(stock.singleWhere((s) => s.part.id == part).count.quantity, 12);
+      expect(
+        await finalShop.db.select(finalShop.db.warehouseCounts).get(),
+        hasLength(651),
+      );
+    },
+  );
+
   test(
     'exclusive profile claim survives until close and existing create refuses',
     () async {
@@ -551,6 +763,22 @@ void main() {
     });
     await expectRefused(profileFor[workspace]!);
   });
+
+  test(
+    'rejoin marker alone blocks local edits and resume without writes',
+    () async {
+      final workspace = await create();
+      await workspace.db.settingsDao.setSetting(kRejoinMarker, 'pending');
+      final before = await workspace.publicBusinessDigest();
+      await expectLater(
+        JobsRepository(workspace.db, workspace.deviceId).createJob('Blocked'),
+        throwsStateError,
+      );
+      expect(await workspace.publicBusinessDigest(), before);
+      await workspace.close();
+      await expectRefused(profileFor[workspace]!);
+    },
+  );
 
   test('installation binding refuses even without company rows', () async {
     final workspace = await create();
