@@ -1,6 +1,7 @@
 import '../../data/app_database.dart';
 import '../installation/installation_security.dart';
 
+const kRejoinMarker = 'company_rejoin_v1';
 const priorCompanyMarkerTables = [
   'company_authority_facts',
   'job_line_baselines',
@@ -206,6 +207,7 @@ Future<void> requireCompanyJoinSchema(AppDatabase db) async {
 /// proves that a shop can use legacy routes without company authority.
 Future<bool> hasCompanyStoreMarkers(AppDatabase db) async {
   await requireCompanyJoinSchema(db);
+  if (await db.settingsDao.getSetting(kRejoinMarker) != null) return true;
   for (final table in companyMarkerTables) {
     if ((await db.customSelect('SELECT 1 FROM $table LIMIT 1').get())
         .isNotEmpty) {

@@ -15,6 +15,7 @@ import 'company_join_test.dart'
         JoinFixture,
         enrollAdditionalFixtureC,
         expectJoinProtectedUnchanged,
+        joinChannels,
         signInJoinOwner,
         sqlSnapshot;
 import 'company_user_disable_domain_test.dart' show provisionDisableFixture;
@@ -79,6 +80,65 @@ Future<CompanyEnrollment> _reopenIssuer(JoinFixture f) async {
 }
 
 void main() {
+  test(
+    'retire only after the matching disable grant is durably revoked',
+    () async {
+      final crew = await _crew();
+      final f = crew.f;
+      final a = f.aEnrollment;
+      final b = f.bEnrollment;
+      await b.signInUser(crew.delegateId, crew.delegatePin);
+      final pair = await initialProvisionPeers(a, b);
+      final grant = await a.issueDisableGrant(
+        owner: f.owner,
+        peer: pair.a,
+        delegateUserId: crew.delegateId,
+        targetUserId: crew.targetId,
+      );
+      await pair.ac.dispose();
+      await pair.bc.dispose();
+      final member = await signInJoinOwner(b);
+      final (rc, ic) = await joinChannels();
+      await CompanyJoin(enrollment: a).acknowledgeJoin(
+        ic,
+        await CompanyJoin(enrollment: b).activationAcknowledgment(rc),
+        ownerSession: f.owner,
+      );
+      final dest = AppDatabase.forTesting(
+        NativeDatabase(File('${f.root.path}/fresh.sqlite')),
+      );
+      addTearDown(dest.close);
+      final reset = EnrolledReset(issuer: a, retired: b, destination: dest);
+      await expectLater(
+        reset.fence(member, issuerOwner: f.owner),
+        throwsA(
+          isA<CompanyBootstrapRefusal>().having(
+            (e) => e.message,
+            'reason',
+            contains('delegated access'),
+          ),
+        ),
+      );
+      expect(member.isValid, isTrue);
+      expect(f.b.canUseCompanyOperations, isTrue);
+      await a.revokeDisableGrant(owner: f.owner, grant: grant);
+      await reset.fence(member, issuerOwner: f.owner);
+      final interruption = StateError('installation CAS refused');
+      f.aStore.beforeWrite = (name) {
+        if (name == f.a.namespace) throw interruption;
+      };
+      await expectLater(reset.retire(f.owner), throwsA(same(interruption)));
+      f.aStore.beforeWrite = null;
+      final cold = await _reopenIssuer(f);
+      final retry = EnrolledReset(issuer: cold, retired: b, destination: dest);
+      await retry.retire(cold.currentSession!);
+      expect(
+        (await retry.replacement()).installation.canUseCompanyOperations,
+        isFalse,
+      );
+    },
+  );
+
   group('Single-target delegated disable', () {
     for (final fault in ['before target', 'after target', 'unrelated Owner']) {
       test('cold revoke resolves interrupted intent: $fault', () async {

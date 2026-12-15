@@ -84,7 +84,9 @@ Future<ProtectedInstallationState> _freshJoinRecipient(
           base64Encode(previous.identity.publicKey) ||
       base64Encode(record.seed) != base64Encode(previous.seed) ||
       record.storeGeneration.value != previous.storeGeneration.value ||
-      record.activation != InstallationActivation.active ||
+      (record.activation != InstallationActivation.active &&
+          !(installation._isReplacement &&
+              record.activation == InstallationActivation.rejoining)) ||
       record.pendingCommand != null) {
     throw const CompanyBootstrapRefusal('Recipient protected identity changed');
   }
@@ -599,10 +601,17 @@ final class CompanyJoin {
     final installation = enrollment.installation;
     await installation.reconcile(enrollment.db);
     final custody = await enrollment._readCustody();
+    final staged =
+        custody != null &&
+        installation._isReplacement &&
+        custody.isMember &&
+        custody.status == 'pending' &&
+        installation._record?.activation == InstallationActivation.rejoining;
     if (custody == null ||
         !custody.isMember ||
-        custody.status != 'active' ||
-        installation.readiness != InstallationReadiness.ready) {
+        (!staged &&
+            (custody.status != 'active' ||
+                installation.readiness != InstallationReadiness.ready))) {
       throw const CompanyBootstrapRefusal(
         'Active member acknowledgment required',
       );
@@ -926,6 +935,7 @@ final class CompanyJoin {
             );
           }
           final recipient = request._body;
+          await _guardRetiredIdentity(enrollment, trust, floors, recipient);
           final capabilities = <String>[
             if (has(user, 'manageJobLifecycle') &&
                 has(issuer, 'manageJobLifecycle'))
@@ -976,7 +986,9 @@ final class CompanyJoin {
                   "SELECT COUNT(*) AS n FROM company_join_requests WHERE side = 'issuer'",
                 )
                 .getSingle();
-            if (count.read<int>('n') >= 128) {
+            final reserved = (await _remainingReservations(enrollment, floors))
+              ..remove(request.requestId);
+            if (count.read<int>('n') + reserved.length >= 128) {
               throw const CompanyBootstrapRefusal(
                 'Enrollment capacity reached',
               );
@@ -1292,6 +1304,13 @@ final class CompanyJoin {
     if (wire['request'] != (_request!['body'] as Map)['request']) {
       throw const CompanyBootstrapRefusal('Provision request differs');
     }
+    if (enrollment.installation._isReplacement) {
+      await _requireReplacementProvision(
+        enrollment.installation,
+        enrollment.db,
+        payload,
+      );
+    }
     final proof = await _validateJoinProvision(
       payload,
       enrollment.installation,
@@ -1337,6 +1356,17 @@ final class CompanyJoin {
   }
 
   Future<CompanyIdentity> acceptProvision(CompanyJoinPreview preview) async {
+    if (enrollment.installation._isReplacement) _resetRefused();
+    await _stage(preview);
+    return (await enrollment.readIdentity())!;
+  }
+
+  Future<void> stageRejoin(CompanyJoinPreview preview) async {
+    if (!enrollment.installation._isReplacement) _resetRefused();
+    await _stage(preview);
+  }
+
+  Future<void> _stage(CompanyJoinPreview preview) async {
     if (!identical(preview._channel, _channel) ||
         _request == null ||
         enrollment.db.hasCallerTransaction) {
@@ -1394,7 +1424,13 @@ final class CompanyJoin {
               previous.values['pinVerifier'] != credential['verifier'])) {
         throw const CompanyBootstrapRefusal('Pending member binding differs');
       }
-      await CompanyBootstrap.preflightFreshShop(db);
+      if (installation._isReplacement) {
+        await _requireReplacementProvision(installation, db, payload);
+      }
+      await CompanyBootstrap.preflightFreshShop(
+        db,
+        rejoining: installation._isReplacement,
+      );
       final recordState = freshRecordState;
       final record = _InstallationRecord.decode(recordState.bytes);
       if (record.companyTrust != null ||
@@ -1442,7 +1478,13 @@ final class CompanyJoin {
               'pinSalt': credential['salt'],
               'pinVerifier': credential['verifier'],
               'pinProfile': credential['profile'],
-              'attempts': previous?.attempts ?? _companyAttempts,
+              'attempts':
+                  previous?.attempts ??
+                  (installation._isReplacement
+                      ? _requestBody(
+                          await _rejoinRequest(installation, db),
+                        )['attempts']
+                      : _companyAttempts),
               'authority': proof.trust.authorityVersion,
               'certificate': proof.member.proofCommitment,
               'activation': pins,
@@ -1560,19 +1602,34 @@ final class CompanyJoin {
     });
     await afterCommit?.call();
     await installation.reconcile(db);
+    if (installation._isReplacement) {
+      final pending = await enrollment._readCustody();
+      if (pending == null ||
+          pending.status != 'pending' ||
+          pending.values['certificate'] != proof.member.proofCommitment) {
+        _resetRefused();
+      }
+      await _validateMemberEvidence(installation, db, pending);
+      return;
+    }
     if (installation.readiness != InstallationReadiness.ready) {
       throw const CompanyBootstrapRefusal(
         'Member activation needs reconciliation',
       );
     }
-    return (await enrollment.readIdentity())!;
   }
 
   Future<Map<String, Object?>> beginJoin(NearbyJoinChannel channel) async {
     channel._requireLive();
     final installation = enrollment.installation;
     final pending = await enrollment._readCustody();
+    final replacement = installation._isReplacement
+        ? await _rejoinRequest(installation, enrollment.db)
+        : null;
     if ((installation.readiness != InstallationReadiness.ready &&
+            !(replacement != null &&
+                installation._record?.activation ==
+                    InstallationActivation.rejoining) &&
             !(pending?.isMember == true && pending?.status == 'pending')) ||
         installation._record?.companyTrust != null ||
         (pending != null &&
@@ -1581,14 +1638,19 @@ final class CompanyJoin {
         'Join needs a fresh unjoined installation',
       );
     }
-    await CompanyBootstrap.preflightFreshShop(enrollment.db);
+    await CompanyBootstrap.preflightFreshShop(
+      enrollment.db,
+      rejoining: replacement != null,
+    );
     _claimCompanyChannel(installation, channel);
     if (!identical(_channel, channel)) {
       final identity = installation.identity!;
       final body = <String, Object?>{
         'v': 1,
         'kind': 'company.join.request@1',
-        'request': const Uuid().v4(),
+        'request': replacement == null
+            ? const Uuid().v4()
+            : _replacementId(_joinDigest(replacement)),
         'nonce': base64Encode(_secureRandom(32)),
         'installation': identity.id.value,
         'generation': identity.generation.value,
@@ -1931,6 +1993,10 @@ Future<bool> _memberCustodyReady(
   _CompanyCustody custody,
 ) async {
   final pins = Map<String, Object?>.from(custody.values['activation'] as Map);
+  if (installation._isReplacement &&
+      !await _confirmed(installation, db, custody)) {
+    return false;
+  }
   if (custody.status != 'active' ||
       custody.installation != record.identity.id.value ||
       custody.generation != record.identity.generation.value ||
@@ -1975,6 +2041,10 @@ Future<bool> _reconcileMember(
     throw const CompanyBootstrapRefusal(
       'Member activation has changed or partial evidence',
     );
+  }
+  if (installation._isReplacement &&
+      !await _confirmed(installation, db, custody)) {
+    return false;
   }
   Future<void> finish() async {
     await db.customStatement(

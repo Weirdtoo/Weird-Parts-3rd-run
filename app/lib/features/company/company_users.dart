@@ -1657,6 +1657,11 @@ extension CompanyUsers on CompanyEnrollment {
     _UserAccount next, {
     required Future<void> Function() requireCurrent,
   }) async {
+    if ((await _readCustody())?.isMember == true && !db.hasCallerTransaction) {
+      return _policyWriter(
+        () => _writeUserAccount(next, requireCurrent: requireCurrent),
+      );
+    }
     final accounts = await _readUserAccounts(reconcile: false);
     final authority = await _checkUserAccount(
       next,
@@ -1676,12 +1681,18 @@ extension CompanyUsers on CompanyEnrollment {
         'Protected user locator or creation request changed',
       );
     }
+    if (installation._isReplacement &&
+        next.values['p'] != null &&
+        (selected == null || selected.values['p'] == null)) {
+      next = await _limitReprovision(this, next, authority);
+    }
     final bytes = next.encode();
     final revision = const Uuid().v4();
     final namespace = companyUserNamespace(
       installation.namespace,
       slot: next.slot,
     );
+    if (db.hasCallerTransaction) await _requireUnfenced();
     await requireCurrent();
     try {
       await installation.store.compareAndSwapState(

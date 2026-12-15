@@ -345,7 +345,8 @@ final class MockLocalWorkspace {
           settings['editor_pin_hash'] is! String ||
           !RegExp(r'^[0-9a-f]{32}:[0-9a-f]{64}$')
               .hasMatch(settings['editor_pin_hash'] as String) ||
-          settings.containsKey(kInstallationBindingKey)) {
+          settings.containsKey(kInstallationBindingKey) ||
+          settings.containsKey(kRejoinMarker)) {
         throw StateError('Mock profile security state does not match');
       }
       for (final table in companyMarkerTables) {

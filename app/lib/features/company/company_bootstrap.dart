@@ -20,6 +20,7 @@ final class CompanyBootstrap {
   static Future<void> preflightFreshShop(
     AppDatabase db, {
     Directory? photosDirectory,
+    bool rejoining = false,
   }) async {
     await requireCompanyJoinSchema(db);
     for (final table in <String>[
@@ -49,7 +50,9 @@ final class CompanyBootstrap {
     }
     final otherSettings = await db
         .customSelect(
-          'SELECT 1 FROM app_settings WHERE key != ? LIMIT 1',
+          rejoining
+              ? "SELECT 1 FROM app_settings WHERE key != ? AND key != '$kRejoinMarker' LIMIT 1"
+              : 'SELECT 1 FROM app_settings WHERE key != ? LIMIT 1',
           variables: [Variable.withString(kInstallationBindingKey)],
         )
         .get();

@@ -350,6 +350,7 @@ sealed class CompanySession {
 
   bool get isValid =>
       !_revoked &&
+      !_owner.installation._retired &&
       identical(_owner._session, this) &&
       _clock.elapsed < const Duration(hours: 8) &&
       _clock.elapsed - _lastUse < const Duration(minutes: 15);
@@ -1011,6 +1012,14 @@ final class CompanyEnrollment {
     _CompanyCustody next, {
     bool confirmLostReply = false,
   }) async {
+    if (next.isMember && next.status == 'active') {
+      if (!db.hasCallerTransaction) {
+        return _policyWriter(
+          () => _writeCustody(next, confirmLostReply: confirmLostReply),
+        );
+      }
+      await _requireUnfenced();
+    }
     final revision = const Uuid().v4();
     final bytes = next.encode();
     try {
@@ -1030,6 +1039,15 @@ final class CompanyEnrollment {
     return _CompanyCustody.decode(bytes, revision: revision);
   }
 
+  Future<void> _requireUnfenced() async {
+    final state = await installation.store.readState(installation.namespace);
+    if (state == null ||
+        _InstallationRecord.decode(state.bytes).activation !=
+            InstallationActivation.active) {
+      _resetRefused();
+    }
+  }
+
   Future<CompanyIdentity?> readIdentity() async {
     final custody = await _readCustody();
     if (custody == null) return null;
@@ -1039,6 +1057,14 @@ final class CompanyEnrollment {
 
   Future<CompanyBootstrapStatus> readStatus() async {
     try {
+      if (installation._isReplacement) {
+        await installation.reconcile(db);
+        if (installation._record?.activation ==
+                InstallationActivation.rejoining &&
+            await _readCustody() == null) {
+          return CompanyBootstrapStatus.unjoined;
+        }
+      }
       if (installation.readiness == InstallationReadiness.unsupported) {
         if (await hasCompanyStoreMarkers(db) ||
             await db.settingsDao.getSetting(kInstallationBindingKey) != null) {
@@ -1143,6 +1169,7 @@ final class CompanyEnrollment {
     required File recoveryFile,
     Directory? photosDirectory,
   }) async {
+    if (installation._isReplacement) _resetRefused();
     if (policy != CompanyContinuityPolicy.localContinuity) {
       throw const CompanyBootstrapRefusal(
         'Company continuity policy is unsupported',
@@ -1275,6 +1302,7 @@ final class CompanyEnrollment {
     required File newRecoveryFile,
     Directory? photosDirectory,
   }) async {
+    if (installation._isReplacement) _resetRefused();
     final pinPattern = installation.namespace.startsWith('synthetic.')
         ? RegExp(r'^\d{4,12}$')
         : RegExp(r'^\d{8,12}$');
