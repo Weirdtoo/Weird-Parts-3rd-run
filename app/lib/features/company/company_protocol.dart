@@ -260,6 +260,43 @@ enum CompanyBootstrapStatus {
 
 enum CompanyContinuityPolicy { localContinuity, boundedAge }
 
+// Local display metadata only. This clock cannot establish freshness, change
+// authority, or attest to the last time another device changed a permission.
+String _authoritySavedKey(_CompanyCustody custody, String facts) {
+  final binding = jsonEncode([
+    custody.company,
+    custody.installation,
+    custody.generation,
+    custody.storeGeneration,
+    facts,
+  ]);
+  return 'local_company_authority_saved_v1.${hashes.sha256.convert(utf8.encode(binding))}';
+}
+
+Future<void> _recordAuthorityTime(
+  AppDatabase db,
+  _CompanyCustody custody,
+  String facts,
+) => db.settingsDao.setSetting(
+  _authoritySavedKey(custody, facts),
+  DateTime.now().toUtc().toIso8601String(),
+);
+
+Future<DateTime?> _readAuthorityTime(
+  AppDatabase db,
+  _CompanyCustody custody,
+) async {
+  final facts = custody.factsCommitment;
+  if (facts == null) return null;
+  final raw = await db.settingsDao.getSetting(
+    _authoritySavedKey(custody, facts),
+  );
+  if (raw == null || raw.length > 30) return null;
+  final time = DateTime.tryParse(raw);
+  if (time == null || !time.isUtc || time.toIso8601String() != raw) return null;
+  return time;
+}
+
 sealed class CompanySession {
   CompanySession._(
     this._owner,
@@ -267,6 +304,7 @@ sealed class CompanySession {
     this.sessionId,
     this._authoritySnapshot,
     this._membershipSnapshot,
+    this.authorityNotice,
   ) : _clock = Stopwatch()..start();
 
   final CompanyEnrollment _owner;
@@ -274,6 +312,7 @@ sealed class CompanySession {
   final String sessionId;
   final String _authoritySnapshot;
   final String _membershipSnapshot;
+  final ({int version, DateTime? savedAt}) authorityNotice;
   final Stopwatch _clock;
   Duration _lastUse = Duration.zero;
   bool _revoked = false;
@@ -362,6 +401,7 @@ final class OwnerSession extends CompanySession {
     super.sessionId,
     super.authoritySnapshot,
     super.membershipSnapshot,
+    super.authorityNotice,
   ) : super._();
 }
 
@@ -372,6 +412,7 @@ final class RestrictedUserSession extends CompanySession {
     super.sessionId,
     super.authoritySnapshot,
     super.membershipSnapshot,
+    super.authorityNotice,
     this._accountCommitment,
     this._certificate,
   ) : super._();
@@ -542,6 +583,7 @@ final class CompanyEnrollment {
     if (trust == null || trust.companyId.value != custody.company) {
       throw const CompanyBootstrapRefusal('Company authority is unavailable');
     }
+    final savedAt = await _readAuthorityTime(db, custody);
     final confirmedCustody = await _readCustody();
     if (confirmedCustody == null || confirmedCustody.status != 'active') {
       throw const CompanyBootstrapRefusal('Company authority is unavailable');
@@ -562,6 +604,12 @@ final class CompanyEnrollment {
       confirmedCustody.isMember
           ? confirmedCustody.values['certificate'] as String
           : trust.factsCommitment,
+      (
+        version: trust.authorityVersion,
+        savedAt: custody.factsCommitment == trust.factsCommitment
+            ? savedAt
+            : null,
+      ),
     );
     _session = session;
     return session;
@@ -1501,6 +1549,7 @@ final class CompanyEnrollment {
               }),
             ),
           );
+      await _recordAuthorityTime(db, custody, commitment);
       await db
           .into(db.companyBootstrapWitnesses)
           .insert(
@@ -1629,6 +1678,7 @@ final class CompanyEnrollment {
               signedBytes: signed,
             ),
           );
+      await _recordAuthorityTime(db, custody, commitment);
       await db
           .into(db.companyBootstrapWitnesses)
           .insert(

@@ -87,6 +87,57 @@ Future<void> _manageUser(
 
 void main() {
   testWidgets(
+    'offline notice keeps Jobs and peer controls reachable at larger text',
+    (tester) async {
+      late JoinFixture f;
+      await tester.runAsync(() async {
+        f = await JoinFixture.create();
+        await f.aEnrollment.signOut();
+      });
+      await tester.binding.setSurfaceSize(const Size(360, 480));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(1.3)),
+            child: child!,
+          ),
+          home: CompanyBootstrapGate(db: f.aDb, installation: f.a),
+        ),
+      );
+      final signIn = find.byKey(const Key('company-signin'));
+      await _wait(tester, signIn);
+      await tester.enterText(
+        find.byKey(const Key('company-signin-pin')),
+        '1234',
+      );
+      await tester.ensureVisible(signIn);
+      await tester.pump();
+      await tester.runAsync(() => tester.tap(signIn));
+      await _wait(tester, find.textContaining('revoked access'));
+      final list = find.byType(Scrollable).first;
+      await tester.scrollUntilVisible(
+        find.byType(CompanyJobsPanel),
+        160,
+        scrollable: list,
+      );
+      final job = find.byKey(const Key('company-job-name'));
+      await _wait(tester, job);
+      await tester.ensureVisible(job);
+      await tester.pump();
+      expect(job.hitTestable(), findsOneWidget);
+      final peer = find.byKey(const Key('company-peer-open'));
+      await tester.scrollUntilVisible(peer, -160, scrollable: list);
+      await tester.pump();
+      expect(peer.hitTestable(), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(peer).onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'second-user ambiguous reset freezes target and PIN while first user stays unchanged',
     (tester) async {
       late JoinFixture f;
@@ -921,6 +972,9 @@ void main() {
         await tester.runAsync(
           () => loadEntered.future.timeout(const Duration(seconds: 10)),
         );
+        expect(find.text('Company authority version 1'), findsOneWidget);
+        expect(find.textContaining('Saved on this device'), findsOneWidget);
+        expect(find.textContaining('revoked access'), findsOneWidget);
         expect(find.byKey(const Key('company-enroll-open')), findsNothing);
         await tester.runAsync(
           () async => tester.tap(find.byKey(const Key('company-peer-open'))),

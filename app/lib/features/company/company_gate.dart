@@ -914,8 +914,30 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     }
     final identity = session.identity;
     final jobsEpoch = _jobsViewEpoch;
+    final saved = session.authorityNotice.savedAt?.toLocal();
+    final labels = MaterialLocalizations.of(context);
     return _frame(identity.name, [
-      const Text('Company authority is active on this installation.'),
+      Column(
+        key: const Key('company-offline-authority'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Company authority version ${session.authorityNotice.version}',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          if (saved == null)
+            const Text('Save time unavailable on this device.')
+          else
+            Text(
+              'Saved on this device ${labels.formatCompactDate(saved)} '
+              'at ${labels.formatTimeOfDay(TimeOfDay.fromDateTime(saved), alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context))}',
+            ),
+          const Text(
+            'Local continuity is on. While offline, this device may miss '
+            'permission changes or revoked access.',
+          ),
+        ],
+      ),
       const SizedBox(height: 16),
       if (session is OwnerSession && identity.isAuthorityOwner)
         OutlinedButton(
@@ -944,10 +966,6 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
           '${_userLifecycle!.name} is disabled on this installation by the authority owner.',
         ),
       const SizedBox(height: 16),
-      const Text(
-        'Local continuity is selected. The encrypted authority package cannot restore shop data. Parts and Job line editing remain unavailable until their company-authorized migration.',
-      ),
-      const SizedBox(height: 16),
       CompanyJobsPanel(
         key: ValueKey('${session.sessionId}:$_jobsViewEpoch'),
         commands: CompanyJobCommands(enrollment: _enrollment),
@@ -961,6 +979,10 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
             setState(() => _jobsInitialLoadFinished = true);
           }
         },
+      ),
+      const SizedBox(height: 16),
+      const Text(
+        'The encrypted authority package cannot restore shop data. Parts and Job line editing remain unavailable until their company-authorized migration.',
       ),
       const SizedBox(height: 16),
       if (session is OwnerSession && identity.isAuthorityOwner) ...[
