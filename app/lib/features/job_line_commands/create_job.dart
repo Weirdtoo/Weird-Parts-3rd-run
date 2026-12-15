@@ -739,23 +739,32 @@ class CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
-      // A committed Job survives sign-out or disablement. Release its receipt
-      // only to the still-authorized session that submitted this command.
-      await ownerSession.requireCurrentAccount();
-      session.validateLiveOwner(ownerSession);
+      await _authorizeJobReceipt(
+        ownerSession,
+        session,
+        CompanyJobAction.create,
+      );
       return result;
     });
   }
 
-  Future<void> requireJobRead(
+  // The write may already be durable. Recheck after completing the protected
+  // intent, including on retry, before disclosing its receipt.
+  Future<void> _authorizeJobReceipt(
     CompanySession session,
-    CompanyJobRead read,
+    VerifiedCompanyOperation operation,
+    CompanyJobAction action,
   ) async {
-    if (read == CompanyJobRead.history && session is! OwnerSession) {
-      throw const JobLineRefusal('Job history requires Owner access');
-    }
-    await enrollment.requireJobReader(session);
+    operation.validateLiveOwner(session);
+    await enrollment.requireJobAction(session, action);
+    operation.validateLiveOwner(session);
   }
+
+  Future<void> requireJobRead(CompanySession session, CompanyJobRead read) =>
+      enrollment.requireJobAction(session, switch (read) {
+        CompanyJobRead.summary => CompanyJobAction.readSummary,
+        CompanyJobRead.history => CompanyJobAction.readHistory,
+      });
 
   Future<T> _readJobs<T>(
     CompanySession ownerSession,

@@ -2035,7 +2035,7 @@ extension CompanyUsers on CompanyEnrollment {
       'generation': custody.generation,
       'grant': custody.grant,
       'credential': user.user['credential'],
-      'permission': 1,
+      'permission': user.user['permission'],
       'authority': trust.authorityVersion,
       'facts': trust.factsCommitment,
       'session': session.sessionId,

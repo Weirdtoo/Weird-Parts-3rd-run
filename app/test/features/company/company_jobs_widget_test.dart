@@ -252,17 +252,43 @@ void main() {
       await Future<void>.delayed(const Duration(seconds: 2));
     });
     await waitForWidget(tester, find.byKey(const Key('company-job-name')));
-    await tester.enterText(
-      find.byKey(const Key('company-job-name')),
-      'Company Gate Job',
+    const jobName = 'Company Gate Job';
+    final create = find.byKey(const Key('company-create-job'));
+    final listed = find.descendant(
+      of: find.byKey(const Key('company-jobs-list')),
+      matching: find.text(jobName),
     );
-    await tester.ensureVisible(find.byKey(const Key('company-create-job')));
-    await tester.runAsync(() async {
-      await tester.tap(find.byKey(const Key('company-create-job')));
-      await Future<void>.delayed(const Duration(seconds: 2));
-    });
-    await waitForWidget(tester, find.text('Company Gate Job'));
-    expect(find.text('Company Gate Job'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('company-job-name')), jobName);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(create);
+    await tester.pumpAndSettle();
+    expect(listed, findsNothing);
+    expect(create.hitTestable(), findsOneWidget);
+    await tester.tap(create);
+    await waitForWidget(tester, listed);
+
+    final rows = await tester.runAsync(
+      () async => (
+        await db.select(db.jobs).getSingle(),
+        await db.select(db.companyJobs).getSingle(),
+      ),
+    );
+    final (job, record) = rows!;
+    expect(job.name, jobName);
+    expect(record.jobId, job.id);
+    expect(record.outgoing, isTrue);
+    final tile = find.ancestor(
+      of: listed,
+      matching: find.byKey(Key('company-job-${job.id}')),
+    );
+    expect(tile, findsOneWidget);
+    expect(
+      find.descendant(
+        of: tile,
+        matching: find.textContaining('Job ID: ${job.id}\n'),
+      ),
+      findsOneWidget,
+    );
     expect(find.byType(HomeShell), findsNothing);
     expect(find.byType(JobsPage), findsNothing);
     expect(find.byType(JobDetailPage), findsNothing);

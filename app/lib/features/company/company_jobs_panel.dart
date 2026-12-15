@@ -62,6 +62,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   bool _loading = true;
   bool _busy = false;
   bool _available = false;
+  bool _createAvailable = false;
   bool _initialLoadNotified = false;
 
   @override
@@ -80,7 +81,8 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   Future<void> _load() async {
     final session = widget.owner;
     try {
-      if (session is RestrictedUserSession) {
+      final actions = await widget.commands.enrollment.jobActions(session);
+      if (!actions.contains(CompanyJobAction.readHistory)) {
         final summaries = await widget.commands.listJobSummaries(
           session: session,
         );
@@ -90,6 +92,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
         setState(() {
           _summaries = summaries;
           _available = true;
+          _createAvailable = actions.contains(CompanyJobAction.create);
           _loading = false;
         });
         return;
@@ -97,15 +100,13 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
       final jobs = await widget.commands.listJobViews(
         ownerSession: widget.owner,
       );
-      final renameAvailable = await widget.commands.canRenameJobs(widget.owner);
+      final renameAvailable = actions.contains(CompanyJobAction.rename);
       final lifecycleReasons = <String, String?>{};
       for (final job in jobs) {
         lifecycleReasons[job.baseJob.id] = await widget.commands
             .lifecycleUnavailableReason(job, widget.owner);
       }
-      final detailsAvailable = await widget.commands.canEditJobDetails(
-        widget.owner,
-      );
+      final detailsAvailable = actions.contains(CompanyJobAction.editDetails);
       final confirmed = widget.owner is OwnerSession
           ? await CompanyCreatedJobSync.confirmedPeerCounts(
               widget.commands.enrollment,
@@ -159,12 +160,15 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
         }
       }
       await widget.commands.requireJobRead(session, CompanyJobRead.history);
-      if (!mounted || !identical(widget.owner, session) || !session.isValid) return;
+      if (!mounted || !identical(widget.owner, session) || !session.isValid) {
+        return;
+      }
       setState(() {
         _jobs = jobs;
         _lifecycleReasons = lifecycleReasons;
         _renameAvailable = renameAvailable;
         _detailsAvailable = detailsAvailable;
+        _createAvailable = actions.contains(CompanyJobAction.create);
         _confirmedPeers = confirmed;
         _heldUserJobs = held;
         _heldDisabledJobs = heldDisabledJobs;
@@ -518,7 +522,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text('Company Jobs', style: TextStyle(fontSize: 20)),
-        if (_available) ...[
+        if (_available && _createAvailable) ...[
           TextField(
             key: const Key('company-job-name'),
             controller: _name,
@@ -537,6 +541,8 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
                   : 'Retry same Job',
             ),
           ),
+        ],
+        if (_available) ...[
           const Text(
             'Jobs are saved on this installation. Use Sync Now with a verified retained peer. Confirmations describe the last successful exchange.',
           ),
