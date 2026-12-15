@@ -450,7 +450,12 @@ final class CompanyPeerAuthentication {
         } on CompanyBootstrapRefusal {
           continue;
         }
-        if (member.device['id'] != local.device['id']) {
+        if (member.device['id'] != local.device['id'] &&
+            await _peerConfirmed(
+              enrollment.db,
+              member,
+              installation.knownSecurityFloors,
+            )) {
           result.add(RetainedCompanyPeer._(member));
         }
       }
@@ -532,7 +537,7 @@ final class CompanyPeerAuthentication {
                     row.companyId.equals(trust.companyId.value) &
                     row.issuerDeviceId.equals(custody.device) &
                     row.proofCommitment.equals(
-                        selected._membership.proofCommitment,
+                      selected._membership.proofCommitment,
                     ),
               ))
               .getSingle();
@@ -543,7 +548,8 @@ final class CompanyPeerAuthentication {
         const {},
       );
       _memberFloors(peer.user, peer.device, trust, floors);
-      if (!_samePeerMembership(peer, selected._membership) ||
+      if (!await _peerConfirmed(enrollment.db, peer, floors) ||
+          !_samePeerMembership(peer, selected._membership) ||
           peer.device['id'] == local.device['id']) {
         throw const CompanyBootstrapRefusal('Retained issuer peer changed');
       }

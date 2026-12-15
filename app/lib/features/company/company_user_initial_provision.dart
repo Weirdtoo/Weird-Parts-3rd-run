@@ -171,7 +171,7 @@ final class _InitialAuthorization {
   };
 }
 
-enum _InitialRecipientState { absent, installed, publicOnly }
+enum _InitialRecipientState { absent, installed, publicOnly, resumeRejoin }
 
 bool _initialProtectedMatches(
   _UserAccount expected,
@@ -1161,6 +1161,25 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
         selected.user['permission'] != scope.fields['permission']) {
       throw const CompanyBootstrapRefusal('Initial user target state differs');
     }
+    if (installation._isReplacement) {
+      // Verify the complete, signed suffix before staging even the first
+      // public record. An ancestor never confers sign-in authority.
+      final request = await _rejoinRequest(installation, db);
+      final prior =
+          (_requestBody(request)['accounts'] as Map)[scope.user] as Map?;
+      if (prior != null &&
+          (prior['disabled'] == true ||
+              (selected.user['credential'] as int) <
+                  (prior['credential'] as int) ||
+              (selected.user['permission'] as int) <
+                  (prior['permission'] as int) ||
+              !{
+                creation.commitment,
+                for (final state in states) state.publicHead,
+              }.contains(prior['head']))) {
+        _resetRefused();
+      }
+    }
     final signed = _joinObject(bundle['privateIssuance'], {
       'body',
       'signature',
@@ -1266,6 +1285,7 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
     final accounts = await _readUserAccounts(reconcile: false);
     final account = accounts.select(scope.user);
     var installedCurrent = false;
+    var resumeRejoin = false;
     if (account != null) {
       if (account.isDisabled ||
           (account.isCurrentState && account.values['j'] != null)) {
@@ -1274,8 +1294,22 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
         );
       }
       final current = await _checkUserAccount(account);
-      if (current.commitment != scope.head ||
-          current.user['credential'] != scope.fields['credential']) {
+      if (installation._isReplacement &&
+          account.isCurrentState &&
+          account.values['p'] == null &&
+          account.values['o'] == null &&
+          account.values['r'] == null &&
+          credential.states.any(
+            (state) => state.certificateBytes == account.certificate,
+          )) {
+        // Only resume this recipient's identical, previously authorized
+        // public prefix. Recheck provenance before installing the verifier.
+        await _requireInitialAuthorization(auth);
+        resumeRejoin = true;
+      }
+      if (!resumeRejoin &&
+          (current.commitment != scope.head ||
+              current.user['credential'] != scope.fields['credential'])) {
         throw const CompanyBootstrapRefusal(
           'Existing user public state differs',
         );
@@ -1350,6 +1384,7 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
     if (installedCurrent) {
       return _InitialRecipientState.installed;
     }
+    if (resumeRejoin) return _InitialRecipientState.resumeRejoin;
     final outgoing = account.values['o'];
     if (!account.isCurrentState ||
         outgoing is! List ||
@@ -1408,7 +1443,8 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
       );
       return;
     }
-    if (classification == _InitialRecipientState.absent) {
+    if (classification == _InitialRecipientState.absent ||
+        classification == _InitialRecipientState.resumeRejoin) {
       for (final state in credential.states) {
         await requireCurrent();
         accounts = await _readUserAccounts(reconcile: false);
@@ -1416,6 +1452,15 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
         final priorSequence = account == null
             ? 1
             : (await _currentUserState(account)).sequence;
+        if (classification == _InitialRecipientState.resumeRejoin &&
+            state.sequence <= priorSequence) {
+          final prefix = credential.states[priorSequence - 2];
+          if (prefix.certificateBytes != account?.certificate ||
+              account?.values['p'] != null) {
+            _resetRefused();
+          }
+          continue;
+        }
         if (state.sequence != priorSequence + 1) {
           throw const CompanyBootstrapRefusal(
             'Initial user staged prefix changed',
@@ -1454,9 +1499,9 @@ extension CompanyUserInitialProvision on CompanyEnrollment {
       account.change({'p': credential.pin}),
       requireCurrent: () async {
         await requireCurrent();
-        if (classification == _InitialRecipientState.publicOnly &&
-            await _classifyInitialRecipient(credential) !=
-                _InitialRecipientState.publicOnly) {
+        if ((classification == _InitialRecipientState.publicOnly ||
+                classification == _InitialRecipientState.resumeRejoin) &&
+            await _classifyInitialRecipient(credential) != classification) {
           throw const CompanyBootstrapRefusal(
             'Inbound user provenance changed before private CAS',
           );

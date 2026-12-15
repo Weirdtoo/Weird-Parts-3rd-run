@@ -70,6 +70,7 @@ part '../company/company_protocol.dart';
 part '../company/company_users.dart';
 part '../company/company_administration.dart';
 part '../company/company_checkpoint.dart';
+part '../company/company_enrolled_reset.dart';
 part '../company/company_authority_fork.dart';
 part '../company/company_user_initial_provision.dart';
 part '../company/company_user_disable.dart';
@@ -100,7 +101,13 @@ extension type UserId(String value) {}
 
 extension type DeviceId(String value) {}
 
-enum InstallationActivation { unjoined, pending, active, needsRecovery }
+enum InstallationActivation {
+  unjoined,
+  pending,
+  active,
+  needsRecovery,
+  rejoining,
+}
 
 enum InstallationReadiness { unsupported, unavailable, needsRecovery, ready }
 
@@ -1195,6 +1202,7 @@ class InstallationSecurity {
   ProtectedInstallationState? _persisted;
   _InstallationRecord? _record;
   String? _membershipCommitment;
+  bool _retired = false;
   ({AppDatabase database, String digest})? _verifiedIssuerReplay;
   NearbyJoinChannel? _activeCompanyChannel;
 
@@ -1433,6 +1441,7 @@ class InstallationSecurity {
       _persisted = await store.readState(namespace);
       final binding = await db.settingsDao.getSetting(kInstallationBindingKey);
       if (_persisted == null) {
+        if (_isReplacement) _resetRefused();
         if (binding != null) {
           throw StateError(
             'Protected identity is missing; recovery is required',
@@ -1507,6 +1516,21 @@ class InstallationSecurity {
     final record = _InstallationRecord.decode(persisted.bytes);
     _record = record;
     identity = record.identity;
+    if (record.floors.keys.any((k) => k.startsWith('fence.')) ||
+        record.companyTrust != null &&
+            (await db.settingsDao.getSetting(_resetFenceKey) != null ||
+                await db.settingsDao.getSetting(_retirementReceiptKey) !=
+                    null)) {
+      _retired = true;
+      _activeCompanyChannel?.close();
+      return;
+    }
+    if (_isReplacement) {
+      await _rejoinRequest(this, db);
+    } else if (record.activation == InstallationActivation.rejoining ||
+        record.floors.keys.any((k) => k.startsWith('rejoin.'))) {
+      _resetRefused();
+    }
     if (!await _reconcileCompanyJoin(this, db)) return;
     final refreshed = await store.readState(namespace);
     if (refreshed != null && refreshed.revision != persisted.revision) {
@@ -1517,6 +1541,7 @@ class InstallationSecurity {
       throw StateError('Company store path does not match protected binding');
     }
     if (record.activation == InstallationActivation.needsRecovery ||
+        record.activation == InstallationActivation.rejoining ||
         record.activation == InstallationActivation.unjoined ||
         await db.settingsDao.getSetting(kInstallationBindingKey) !=
             record.binding) {

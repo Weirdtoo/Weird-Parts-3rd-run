@@ -315,6 +315,12 @@ extension CompanyAdministration on CompanyEnrollment {
       () => _policyWriter(() async {
         if (delegateUserId == targetUserId) _denyAdministration();
         await _issuerPeer(owner, peer);
+        final reservation = await _reservation(installation);
+        if (reservation != null &&
+            reservation.value['certificate'] ==
+                peer._held.peer._membership.proofCommitment) {
+          _denyAdministration();
+        }
         final prior = await _readAdmin(owner);
         if (prior != null &&
             (!prior.record.revoked || prior.record.terminalRequest != null)) {

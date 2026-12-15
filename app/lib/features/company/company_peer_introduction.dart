@@ -343,7 +343,7 @@ final class _CompanyPeerRoster {
             ..where((t) => t.requestId.equals(request) & t.ordinal.equals(9)))
           .getSingleOrNull();
 
-  Future<void> _requireActivated(
+  static Future<void> _requireActivated(
     ResolvedCompanyMembership member,
     String request,
     CompanyJoinEvent? ack,
