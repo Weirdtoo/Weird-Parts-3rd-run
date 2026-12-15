@@ -405,6 +405,84 @@ void main() {
     return member;
   }
 
+  test('first over-capacity refresh leaves the last verified package selected and stale', () async {
+    final pin = _pin();
+    final delegate = await issuer.enrollment.createRestrictedUser(
+      owner: owner,
+      requestId: const Uuid().v4(),
+      name: 'Delegated administrator',
+      pin: pin,
+    );
+    final member = await joinedReader(delegate.userId, pin);
+    final peers = await initialProvisionPeers(
+      issuer.enrollment,
+      member.enrollment,
+    );
+    var previous = legacy;
+    var phrase = legacyPhrase;
+    final good = <String>[];
+    var refused = false;
+    try {
+      for (var index = 0; index < 22; index++) {
+        final grant = await issuer.enrollment.issueDisableGrant(
+          owner: owner,
+          peer: peers.a,
+          delegateUserId: delegate.userId,
+          targetUserId: userId,
+        );
+        final destination = file('grant-$index.wpca');
+        final next = const Uuid().v4();
+        final prior = await current();
+        final sql = await issuer.db.settingsDao.getSetting(
+          'company_checkpoint_head_v1',
+        );
+        final slot = companyCustodyNamespace(issuer.namespace);
+        final revision = issuer.store.delegate.states[slot]!.revision;
+        expect(prior.needsRefresh, isTrue);
+        try {
+          final result = await refresh(previous, phrase, destination, next);
+          expect(result.needsRefresh, isFalse);
+          expect(result.reference, hasLength(192));
+          good.add(result.reference!);
+          previous = destination;
+          phrase = next;
+        } on CompanyBootstrapRefusal catch (error) {
+          expect(error.message, contains('capacity'));
+          expect(good, isNotEmpty);
+          expect(destination.existsSync(), isFalse);
+          expect(_digest(previous), prior.digest);
+          expect(good.last, startsWith(prior.digest));
+          expect(issuer.store.delegate.states[slot]!.revision, revision);
+          expect(
+            await issuer.db.settingsDao.getSetting(
+              'company_checkpoint_head_v1',
+            ),
+            sql,
+          );
+          final after = await current();
+          expect(after.version, prior.version);
+          expect(after.digest, prior.digest);
+          expect(after.needsRefresh, isTrue);
+          expect(after.reference, isNull);
+          refused = true;
+          break;
+        }
+        await issuer.enrollment.revokeDisableGrant(owner: owner, grant: grant);
+      }
+    } finally {
+      await peers.ac.dispose();
+      await peers.bc.dispose();
+    }
+    expect(refused, isTrue);
+    await issuer.restart();
+    owner = await issuer.enrollment.signIn(ownerPin);
+    final retained = await current();
+    expect(retained.digest, _digest(previous));
+    expect(retained.version, good.length);
+    expect(retained.needsRefresh, isTrue);
+    expect(retained.reference, isNull);
+  }, timeout: const Timeout(Duration(minutes: 8)));
+
   test('replacing a revoked delegation preserves both floors in a clean cold checkpoint', () async {
     final delegatePin = _pin();
     final delegate = await issuer.enrollment.createRestrictedUser(

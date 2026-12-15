@@ -686,6 +686,39 @@ void main() {
           await expectLater(e.enrollment.signIn(e.pin), denied);
           expect(await anchor.snapshot(), decided);
           expect(await d.snapshot(), stable);
+          // Two valid activated children share D, but D has never registered
+          // a resolver policy. A linear activation is not a resolution grant.
+          final unregistered = await d.enrollment.currentCheckpoint(
+            owner: restoredOwner,
+          );
+          expect(unregistered.version, 0);
+          final sibling = await device('unregistered');
+          await recoverPublished(sibling, unregistered.reference!);
+          final serialZero = [
+            await next!.signInAndExport(),
+            await sibling.signInAndExport(),
+          ];
+          for (final child in serialZero) {
+            expect(
+              await d.enrollment.observeAuthorityHead(signedHead: child.bytes),
+              identical(child, serialZero.last),
+            );
+          }
+          await d.reopen();
+          expect(
+            await d.enrollment.readStatus(),
+            CompanyBootstrapStatus.needsRecovery,
+          );
+          final frozen = await d.snapshot();
+          await expectLater(d.enrollment.pendingAuthorityFork(), denied);
+          for (final child in serialZero.reversed) {
+            expect(
+              await d.enrollment.observeAuthorityHead(signedHead: child.bytes),
+              isTrue,
+            );
+          }
+          expect(await d.snapshot(), frozen);
+          await expectLater(d.enrollment.pendingAuthorityFork(), denied);
         }
       },
       timeout: const Timeout(Duration(minutes: 8)),

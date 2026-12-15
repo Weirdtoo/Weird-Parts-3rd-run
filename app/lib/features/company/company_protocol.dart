@@ -1363,28 +1363,13 @@ final class CompanyEnrollment {
       _requireRecoveryFloors(source.floors);
       final root = await Ed25519().newKeyPair();
       final generatedGrant = const Uuid().v4();
-      final issuer = (source.body['users'] as List).single as Map;
-      final epoch = (source.body['authority'] as int) + 1;
-      final company = source.body['company'] as String;
-      final forecast = _highestFloors([
-        source.floors,
-        {
-          'authority.$company': epoch,
-          'grant.$generatedGrant': 1,
-          'credential.${issuer['id']}': (issuer['credential'] as int) + 1,
-        },
-      ]);
-      _checkRecoveryAdvance(forecast, source.floors, source.body, epoch);
-      _requireRecoveryCapacity(
+      _requireSuccessorCapacity(
         installation._record!,
-        CompanyTrustAnchor(
-          companyId: CompanyId(company),
-          rootKey: Uint8List.fromList((await root.extractPublicKey()).bytes),
-          authorityVersion: epoch,
-          factsCommitment: source.digest,
-          policy: 'localContinuity',
-        ),
-        forecast,
+        source.body,
+        source.floors,
+        generatedGrant,
+        Uint8List.fromList((await root.extractPublicKey()).bytes),
+        source.digest,
       );
       final recovery = await Ed25519().newKeyPair();
       final salt = _secureRandom(16);

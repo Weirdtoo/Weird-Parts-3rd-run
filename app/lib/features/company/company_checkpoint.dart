@@ -256,6 +256,44 @@ typedef _SecuritySnapshot = ({
 String _snapshotHash(_SecuritySnapshot snapshot) =>
     _joinDigest({'floors': snapshot.floors, 'evidence': snapshot.evidence});
 
+// Forecast the same state on both sides. A replacement must leave room for
+// a fresh grant, the next epoch and a command with both recovery witnesses.
+void _requireSuccessorCapacity(
+  _InstallationRecord record,
+  Map<String, dynamic> facts,
+  Map<String, int> floors,
+  String grant,
+  Uint8List publicKey,
+  String commitment,
+) {
+  final owner = (facts['users'] as List).single as Map;
+  final epoch = (facts['authority'] as int) + 1;
+  final company = facts['company'] as String;
+  if (epoch > 17) {
+    throw const CompanyBootstrapRefusal('Recovery lineage capacity reached');
+  }
+  final projected = _highestFloors([
+    floors,
+    {
+      'authority.$company': epoch,
+      'grant.$grant': 1,
+      'credential.${owner['id']}': (owner['credential'] as int) + 1,
+    },
+  ]);
+  _checkRecoveryAdvance(projected, floors, facts, epoch);
+  _requireRecoveryCapacity(
+    record,
+    CompanyTrustAnchor(
+      companyId: CompanyId(company),
+      rootKey: publicKey,
+      authorityVersion: epoch,
+      factsCommitment: commitment,
+      policy: 'localContinuity',
+    ),
+    projected,
+  );
+}
+
 extension CompanyCheckpoints on CompanyEnrollment {
   Future<_SecuritySnapshot> _checkpointState(OwnerSession owner) async {
     final custody = await _requireUserAdministrator(owner);
@@ -376,6 +414,14 @@ extension CompanyCheckpoints on CompanyEnrollment {
     }
     final snapshot = await _policyWriter(() => _checkpointState(owner));
     final floors = _highestFloors([source.floors, snapshot.floors]);
+    _requireSuccessorCapacity(
+      installation._record!,
+      source.body,
+      floors,
+      const Uuid().v4(),
+      trust.rootKey,
+      trust.factsCommitment,
+    );
     final security = _snapshotHash((
       floors: floors,
       evidence: snapshot.evidence,

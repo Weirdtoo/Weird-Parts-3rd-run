@@ -196,7 +196,20 @@ Future<String> _verifyResolution(
   final right = _rotationOf(other);
   final ids = [_joinDigest(selected), _joinDigest(other)]..sort();
   final resolver = (anchor['recovery'] as Map)['key'] as String;
+  // A signed activation reference alone authorizes a linear successor only.
+  // The two children must attest the very same registered resolver policy.
+  final checkpoint = _joinObject(left['checkpoint'], {
+    'registration',
+    'reference',
+  });
+  final policy = await _registrationBody(
+    checkpoint['registration'],
+    left['previousRoot'] as String,
+  );
+  _bindRegistration(policy, anchor);
   if (proof['v'] != 1 ||
+      proof['policy'] != policy['policy'] ||
+      resolver != policy['resolver'] ||
       proof['policy'] != _resolverPolicy ||
       proof['resolver'] != resolver ||
       proof['anchor'] != _joinDigest(anchor) ||
@@ -377,6 +390,7 @@ final class CompanyRecoveryFork {
     final head = await _registeredCheckpoint(_observer.db, local, trust);
     final first = current.entries.first._rotation['checkpoint'] as Map;
     if (head.serial == 0 ||
+        _joinDigest(first['registration']) != head.registration ||
         !(first['reference'] as String).startsWith(head.digest) ||
         _securityCanonical(first) !=
             _securityCanonical(current.entries.last._rotation['checkpoint']) ||
