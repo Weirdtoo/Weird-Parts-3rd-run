@@ -27,6 +27,17 @@ Uint8List _image(int red) {
   return img.encodePng(image);
 }
 
+// Exercise the schema check with an otherwise authentic archive, without
+// rewriting the signed payload or changing SQLite's on-disk user_version.
+final class _ArchiveDatabase extends AppDatabase {
+  _ArchiveDatabase(super.executor) : super.forTesting();
+
+  bool reportFutureSchema = false;
+
+  @override
+  int get schemaVersion => super.schemaVersion + (reportFutureSchema ? 1 : 0);
+}
+
 final class _Shop {
   _Shop(this.root);
 
@@ -60,7 +71,7 @@ final class _Shop {
   }
 
   Future<void> _open() async {
-    final database = AppDatabase.forTesting(
+    final database = _ArchiveDatabase(
       NativeDatabase(File('${root.path}/shop.sqlite')),
     );
     final security = InstallationSecurity(
@@ -271,7 +282,7 @@ void main() {
     expect(await shop.jobs.listJobs(ownerSession: current), hasLength(3));
   }, timeout: const Timeout(Duration(minutes: 2)));
 
-  test('wrong shop, damaged ciphertext, unknown version and missing photo refuse before activation', () async {
+  test('wrong shop, damaged ciphertext, future schema, unknown version and missing photo refuse before activation', () async {
     final shop = await _Shop.create();
     final other = await _Shop.create();
     final owner = shop.owner;
@@ -334,6 +345,28 @@ void main() {
     }
 
     await changeArchive((body) => body['v'] = 999);
+    final futureFile = File('${shop.root.path}/future.wpb');
+    final database = shop.db as _ArchiveDatabase;
+    database.reportFutureSchema = true;
+    try {
+      await shop.enrollment.exportBusinessArchive(
+        owner,
+        futureFile,
+        shop.password,
+      );
+    } finally {
+      database.reportFutureSchema = false;
+    }
+    final futurePayload = await codec.decrypt(
+      await futureFile.readAsBytes(),
+      shop.password,
+    );
+    final futureBody = jsonDecode(
+      utf8.decode(futurePayload.sqliteBytes),
+    )['body'];
+    expect(futureBody['schema'], database.schemaVersion + 1);
+    expect(futureBody['v'], body['v']);
+    await reject(futureFile, shop.password, refused);
     await changeArchive((body) {
       final data = body['data'] as Map;
       final photo = jsonDecode(data['photo'] as String) as Map;
