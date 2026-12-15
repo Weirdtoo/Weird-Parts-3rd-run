@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
@@ -439,6 +440,30 @@ void main() {
     expect(fresh.id.value, isNot(original.id.value));
     expect(fresh.generation.value, isNot(original.generation.value));
     expect(fresh.publicKey, isNot(equals(original.publicKey)));
+    // Isolate each public identity field. A rejected old ACK or mismatched
+    // reservation alone would not prove the issuer checked the retired key.
+    final trust = (await run.issuer.installation.readCompanyTrust(f.aDb))!;
+    final floors = run.issuer.installation.knownSecurityFloors;
+    final recipient = {
+      'installation': fresh.id.value,
+      'generation': fresh.generation.value,
+      'key': base64Encode(fresh.publicKey),
+    };
+    await requireUnretiredJoinIdentity(f.aDb, trust, floors, recipient);
+    for (final prior in {
+      'installation': original.id.value,
+      'generation': original.generation.value,
+      'key': base64Encode(original.publicKey),
+    }.entries) {
+      await expectLater(
+        requireUnretiredJoinIdentity(f.aDb, trust, floors, {
+          ...recipient,
+          prior.key: prior.value,
+        }),
+        throwsA(isA<CompanyBootstrapRefusal>()),
+        reason: 'Retired ${prior.key} alone must prevent re-enrollment',
+      );
+    }
     expect(
       next.installation.receivingStoreGeneration!.value,
       isNot(storeGeneration),

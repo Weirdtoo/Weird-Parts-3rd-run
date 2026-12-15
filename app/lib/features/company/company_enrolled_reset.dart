@@ -1105,7 +1105,6 @@ Future<void> _guardRetiredIdentity(
   Map<String, int> floors,
   Map<String, Object?> recipient,
 ) async {
-  final db = enrollment.db;
   _userBase64(recipient['key'], 32);
   final slot = await _reservation(enrollment.installation);
   final reserved = await _remainingReservations(enrollment, floors);
@@ -1121,6 +1120,18 @@ Future<void> _guardRetiredIdentity(
       _replacementId(slot.value['digest'] as String) != requested) {
     _resetRefused();
   }
+  await requireUnretiredJoinIdentity(enrollment.db, trust, floors, recipient);
+}
+
+/// Check public identity reuse independently of the reservation. Passing this
+/// check alone never authorizes a Join or proves possession of a key.
+@visibleForTesting
+Future<void> requireUnretiredJoinIdentity(
+  AppDatabase db,
+  CompanyTrustAnchor trust,
+  Map<String, int> floors,
+  Map<String, Object?> recipient,
+) async {
   if (!floors.keys.any(
     (k) =>
         k.startsWith('revocation.grant.') || k.startsWith('revocation.device.'),
