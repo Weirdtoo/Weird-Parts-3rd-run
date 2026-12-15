@@ -136,13 +136,11 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
     String origin,
     String request,
   ) async {
-    final keys = ['$_reportPrefix$job', _reservedRequest(origin, request)];
-    final existing =
-        await (db.select(db.appSettings)
-              ..where((s) => s.key.isIn(keys))
-              ..limit(1))
-            .getSingleOrNull();
-    if (existing != null) _invalidReview('Create identity held for review');
+    final history = await _ReviewHistory.open(this);
+    if (history.entries.containsKey('$_reportPrefix$job') ||
+        history.entries.containsKey(_reservedRequest(origin, request))) {
+      _invalidReview('Create identity held for review');
+    }
   }
 
   Future<_JobReviewSubject> _subject(
@@ -303,10 +301,11 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
         !held.authenticates(availability, operationBytes)) {
       _invalidReview('Wrong held Job or connection');
     }
-    await availability.run(
-      () => db.transaction(() async {
+    await availability.run(() async {
+      final committed = await db.transaction(() async {
         await _reviewWriter();
         await availability.requireCurrent();
+        final history = await _ReviewHistory.open(this);
         final subject = await _subject(operationBytes);
         final job = subject.job;
         final key = '$_reportPrefix$job';
@@ -330,22 +329,19 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
             'bytes': operationBytes,
             'signature': signature,
           });
-          await _insertReviewValue(
+          await history.insert(
             _reservedRequest(subject.generation, subject.request),
             job,
           );
-          await _insertReviewValue(key, saved);
+          await history.insert(key, saved);
         }
         await _verifyRecording(subject, saved);
         await availability.requireCurrent();
-      }),
-    );
-  }
-
-  Future<void> _insertReviewValue(String key, String value) async {
-    await db
-        .into(db.appSettings)
-        .insert(AppSettingsCompanion.insert(key: key, value: value));
+        await history.seal(availability.requireCurrent);
+        return history;
+      });
+      await committed.verifyCommitted();
+    });
   }
 
   Future<_JobReviewSubject> _reviewSubject(
@@ -373,7 +369,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   Future<T> _withReview<T>(
     OwnerSession owner,
     String job,
-    Future<T> Function(_JobReviewSubject) action, {
+    Future<T> Function(_JobReviewSubject, _ReviewHistory) action, {
     String? plannedDisable,
     bool manage = false,
   }) async {
@@ -385,18 +381,21 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
 
     return owner.runLocalCommand(() async {
       await authorize();
-      final result = await db.transaction(() async {
+      final (result, committed) = await db.transaction(() async {
         await _reviewWriter();
         await authorize();
+        final history = await _ReviewHistory.open(this);
         final subject = await _reviewSubject(
           owner,
           job,
           plannedDisable: plannedDisable,
         );
-        final result = await action(subject);
+        final result = await action(subject, history);
         await authorize();
-        return result;
+        await history.seal(authorize);
+        return (result, history);
       });
+      await committed.verifyCommitted();
       await authorize();
       return result;
     });
@@ -437,6 +436,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   }
 
   Future<void> _appendProof(
+    _ReviewHistory history,
     _JobReviewSubject subject,
     String proof, {
     required bool local,
@@ -447,7 +447,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
     if ((local && prior.isNotEmpty) || prior.length >= 3) {
       _invalidReview('Job review already decided');
     }
-    await _insertReviewValue(key, proof);
+    await history.insert(key, proof);
   }
 
   Future<JobAuthorityReview> jobAuthorityReview({
@@ -456,7 +456,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   }) => _withReview(
     owner,
     jobId,
-    (subject) async => JobAuthorityReview._(
+    (subject, _) async => JobAuthorityReview._(
       subject.operation,
       subject.disablement!,
       List.unmodifiable((await _proofs(subject)).values),
@@ -473,7 +473,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   }) => _withReview(
     owner,
     jobId,
-    (subject) async {
+    (subject, history) async {
       final custody = await _requireUserAdministrator(owner);
       final body = subject.statement('include', null);
       final proof = _securityCanonical({
@@ -493,7 +493,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
         if (count.read<int>('n') >= kCompanyJobListLimit) {
           _invalidReview('Planned inclusion capacity reached');
         }
-        await _insertReviewValue(key, proof);
+        await history.insert(key, proof);
       }
       if (await db.settingsDao.getSetting(key) != proof) {
         _invalidReview('Saved Job inclusion differs');
@@ -517,7 +517,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
     required String jobId,
     required JobReviewAction action,
     String? reason,
-  }) => _withReview(owner, jobId, (subject) async {
+  }) => _withReview(owner, jobId, (subject, history) async {
     if (action == JobReviewAction.refuse) {
       _requireReviewReason(reason);
     } else if (reason != null) {
@@ -529,7 +529,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
       'body': body,
       'signature': await _signReview(body, _decisionDomain, custody.rootSeed),
     });
-    await _appendProof(subject, proof, local: true);
+    await _appendProof(history, subject, proof, local: true);
     return proof;
   }, manage: true);
 
@@ -541,7 +541,7 @@ extension CompanyJobAuthorityReview on CompanyEnrollment {
   }) => _withReview(
     owner,
     jobId,
-    (subject) => _appendProof(subject, proof, local: false),
+    (subject, history) => _appendProof(history, subject, proof, local: false),
   );
 }
 

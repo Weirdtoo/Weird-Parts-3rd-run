@@ -105,9 +105,17 @@ final class _CompanyCustody {
       'activation',
     };
     final member = raw['v'] == 2;
-    final keys = member
-        ? memberKeys
-        : {...ownerKeys, if (raw['v'] == 3) 'enrollment'};
+    final keys = {
+      if (member) ...memberKeys else ...ownerKeys,
+      if (raw['v'] == 3) 'enrollment',
+      if (raw.containsKey('jobReview')) 'jobReview',
+    };
+    if (raw.containsKey('jobReview')) {
+      _joinHash(raw['jobReview']);
+      if (raw['status'] != 'active') {
+        throw const FormatException('Inactive Job review history');
+      }
+    }
     if (raw.keys.toSet().difference(keys).isNotEmpty ||
         keys.difference(raw.keys.toSet()).isNotEmpty ||
         ![1, 2, 3].contains(raw['v']) ||

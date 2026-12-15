@@ -133,6 +133,8 @@ String canonicalJoinTest(Object? value) {
 
 enum JoinStoreCapacityFault { issuerReservation, recipientReservation }
 
+enum ReviewPublicationFault implements Exception { beforeWrite, lostReply }
+
 final class TestProtectedStoreCapacityRefusal implements Exception {
   const TestProtectedStoreCapacityRefusal();
 }
@@ -142,6 +144,7 @@ final class JoinActivationStore
   final delegate = JobTestStore();
   Map<String, ProtectedInstallationState> get states => delegate.states;
   JoinStoreCapacityFault? refuseNextCapacityAt;
+  ReviewPublicationFault? nextReviewFault;
   int capacityRefusalCount = 0;
   void Function(String namespace)? onRead;
   Future<void>? Function(String namespace)? beforeRead;
@@ -189,6 +192,18 @@ final class JoinActivationStore
       throw const TestProtectedStoreCapacityRefusal();
     }
     final prior = states[namespace];
+    final reviewFault = nextReviewFault;
+    final changingReview =
+        reviewFault != null &&
+        namespace.endsWith('.company-custody') &&
+        prior != null &&
+        after['jobReview'] is String &&
+        after['jobReview'] !=
+            (jsonDecode(utf8.decode(prior.bytes)) as Map)['jobReview'];
+    if (changingReview && reviewFault == ReviewPublicationFault.beforeWrite) {
+      nextReviewFault = null;
+      throw ReviewPublicationFault.beforeWrite;
+    }
     final wasUnjoined =
         prior != null &&
         (jsonDecode(utf8.decode(prior.bytes)) as Map)['companyTrust'] == null;
@@ -198,6 +213,10 @@ final class JoinActivationStore
       nextRevision: nextRevision,
       bytes: bytes,
     );
+    if (changingReview && reviewFault == ReviewPublicationFault.lostReply) {
+      nextReviewFault = null;
+      throw ReviewPublicationFault.lostReply;
+    }
     if (loseNextPeerIntroductionReply && namespace.contains('.peer-intro-')) {
       loseNextPeerIntroductionReply = false;
       throw StateError('Lost protected peer introduction CAS response');
@@ -221,6 +240,9 @@ typedef OwnerDataSnapshot = ({
   List<CompanyJob> history,
   String packageSha256,
 });
+
+Future<OwnerSession> signInJoinOwner(CompanyEnrollment enrollment) =>
+    enrollment.signIn('1234');
 
 final class JoinFixture {
   JoinFixture(
@@ -288,7 +310,7 @@ final class JoinFixture {
       b,
       ae,
       be,
-      await ae.signIn('1234'),
+      await signInJoinOwner(ae),
     );
     addTearDown(fixture.closeAndCheckOwnerData);
     fixture.allowOwnerAdditions = allowOwnerAdditions;

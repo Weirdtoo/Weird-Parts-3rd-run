@@ -30,6 +30,43 @@ Future<String> _provision(JoinFixture f) async {
   return user.userId;
 }
 
+Future<List<AppSetting>> _reviewRows(AppDatabase db) async =>
+    (await db.select(db.appSettings).get())
+        .where((row) => row.key.startsWith('company.job.review.'))
+        .toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+
+// Replace only the synthetic review ledger, including its SQL head. Neither
+// the original Job nor the protected user record participates in this swap.
+Future<void> _restoreReviewRows(AppDatabase db, List<AppSetting> rows) =>
+    db.transaction(() async {
+      await db.customStatement(
+        "DELETE FROM app_settings WHERE key GLOB 'company.job.review.*'",
+      );
+      for (final row in rows) {
+        await db.into(db.appSettings).insert(row);
+      }
+    });
+
+Future<void> _expectReviewHeld(CompanyEnrollment issuer, String job) async {
+  final before = await _reviewRows(issuer.db);
+  final owner = issuer.currentSession!;
+  final denied = throwsA(isA<CompanyBootstrapRefusal>());
+  await expectLater(
+    issuer.jobAuthorityReview(owner: owner, jobId: job),
+    denied,
+  );
+  await expectLater(
+    issuer.decideJobReview(
+      owner: owner,
+      jobId: job,
+      action: JobReviewAction.adopt,
+    ),
+    denied,
+  );
+  expect(await _reviewRows(issuer.db), before);
+}
+
 void main() {
   test(
     'disable winning during inclusion rolls back the pending proof',
@@ -270,6 +307,33 @@ void main() {
           );
           await f.bDb.customStatement('DROP TRIGGER review_interrupt');
           expect(await sqlSnapshot(f.bDb), before);
+
+          // SQL accepted the legitimate pair but also introduced a row the
+          // writer never authorized. Nothing may be sealed or left behind.
+          final slot = companyCustodyNamespace(f.b.namespace);
+          final revision = f.bStore.states[slot]!.revision;
+          await f.bDb.customStatement("""
+            CREATE TEMP TRIGGER review_extra AFTER INSERT ON app_settings
+            WHEN NEW.key GLOB 'company.job.review.report.v1.*'
+            BEGIN
+              INSERT INTO app_settings (key, value)
+              VALUES ('company.job.review.request.v1.unexpected', 'unexpected');
+            END
+          """);
+          try {
+            await expectLater(
+              b.recordHeldJob(
+                availability: pair.ba,
+                held: held,
+                operationBytes: bytes,
+              ),
+              refused,
+            );
+          } finally {
+            await f.bDb.customStatement('DROP TRIGGER review_extra');
+          }
+          expect(await sqlSnapshot(f.bDb), before);
+          expect(f.bStore.states[slot]!.revision, revision);
         }
         await b.recordHeldJob(
           availability: pair.ba,
@@ -339,6 +403,54 @@ void main() {
     await deliver();
     expect(await sqlSnapshot(f.bDb), beforeRestart);
     final b = f.bEnrollment;
+    final rows = await _reviewRows(f.bDb);
+    final report = rows.singleWhere(
+      (r) => r.key == 'company.job.review.report.v1.$adopt',
+    );
+    final reservation = rows.singleWhere(
+      (r) =>
+          r.key.startsWith('company.job.review.request.v1.') &&
+          r.value == adopt,
+    );
+    final slot = companyCustodyNamespace(f.b.namespace);
+    final revision = f.bStore.states[slot]!.revision;
+    final newJob = _ids.v4();
+    final newRequest = _ids.v4();
+    Future<void> reserveFresh() => f.bDb.transaction(
+      () => b.requireUnreservedCreate(
+        newJob,
+        originals[adopt]!.originGeneration,
+        newRequest,
+      ),
+    );
+    await reserveFresh();
+    for (final missing in [report, reservation, null]) {
+      if (missing == null) {
+        await _restoreReviewRows(f.bDb, const []);
+      } else {
+        expect(await f.bDb.delete(f.bDb.appSettings).delete(missing), 1);
+      }
+      final damaged = await _reviewRows(f.bDb);
+      // Even a different report or an unrelated fresh identity must fail
+      // while the authenticated ledger is incomplete.
+      for (final id in [adopt, refuse]) {
+        await expectLater(
+          b.jobAuthorityReview(owner: b.currentSession!, jobId: id),
+          refused,
+        );
+      }
+      await expectLater(reserveFresh(), refused);
+      expect(await _reviewRows(f.bDb), damaged);
+      expect(f.bStore.states[slot]!.revision, revision);
+      await _restoreReviewRows(f.bDb, rows);
+      await compare(adopt, JobReviewStatus.authorityReview, null);
+      await reserveFresh();
+    }
+    await f.bDb.settingsDao.setSetting('test.unrelated.setting', 'changed');
+    await compare(refuse, JobReviewStatus.authorityReview, null);
+    await reserveFresh();
+    expect(await _reviewRows(f.bDb), rows);
+    expect(f.bStore.states[slot]!.revision, revision);
     await expectLater(
       b.decideJobReview(
         owner: b.currentSession!,
@@ -373,10 +485,12 @@ void main() {
       refused,
     );
     await expectLater(
-      b.requireUnreservedCreate(
-        _ids.v4(),
-        originals[adopt]!.originGeneration,
-        originals[adopt]!.requestId,
+      f.bDb.transaction(
+        () => b.requireUnreservedCreate(
+          _ids.v4(),
+          originals[adopt]!.originGeneration,
+          originals[adopt]!.requestId,
+        ),
       ),
       refused,
     );
@@ -496,24 +610,54 @@ void main() {
     );
     expect(admitted.outgoing, isFalse);
     final request = _ids.v4();
+    final slot = companyCustodyNamespace(f.a.namespace);
+    final initialCustody = f.aStore.states[slot]!;
+    final initialRows = await _reviewRows(f.aDb);
     final inclusion = await a.attestJobAtCutoff(
       owner: f.owner,
       jobId: job,
       disableRequest: request,
-    );
-    // Model the earlier draft's detached proof. Move just the synthetic
-    // pending entry aside so the two independent signed facts can be supplied
-    // in opposite orders. This is not a completeness or rollback guarantee.
-    await f.aDb.customStatement(
-      "UPDATE app_settings SET key = 'test.detached.' || key "
-      "WHERE key GLOB 'company.job.review.inclusion.v1.*' AND value = ?",
-      [inclusion],
     );
     await a.disableRestrictedUser(
       owner: f.owner,
       userId: user,
       requestId: request,
     );
+    Future<JobAuthorityReview> read() =>
+        a.jobAuthorityReview(owner: f.owner, jobId: job);
+    expect((await read()).status, JobReviewStatus.includedAtCutoff);
+    final includedCustody = f.aStore.states[slot]!;
+    final includedRows = await _reviewRows(f.aDb);
+    final pending = includedRows.singleWhere((r) => r.value == inclusion);
+    const headKey = 'company.job.review.head.v1';
+    final head = includedRows.singleWhere((r) => r.key == headKey);
+    for (final invalid in <Object>['a' * 8192, _bytes(head.value)]) {
+      await f.aDb.customStatement(
+        'UPDATE app_settings SET value = ? WHERE key = ?',
+        [invalid, headKey],
+      );
+      await expectLater(read(), throwsA(isA<CompanyBootstrapRefusal>()));
+      expect(f.aStore.states[slot]!.revision, includedCustody.revision);
+      await f.aDb.settingsDao.setSetting(headKey, head.value);
+    }
+    expect((await read()).status, JobReviewStatus.includedAtCutoff);
+    // Losing the only inclusion must not let the Owner sign a competing action.
+    expect(await f.aDb.delete(f.aDb.appSettings).delete(pending), 1);
+    await _expectReviewHeld(a, job);
+    expect(f.aStore.states[slot]!.revision, includedCustody.revision);
+    await f.aDb.into(f.aDb.appSettings).insert(pending);
+    expect((await read()).status, JobReviewStatus.includedAtCutoff);
+
+    // Model a second branch from the same pre-inclusion state. Rewind both
+    // test witnesses together only after proving the rest of custody, including
+    // attempts, is unchanged. The signed disable stays in its own user slot.
+    final original = jsonDecode(utf8.decode(initialCustody.bytes)) as Map;
+    final included = jsonDecode(utf8.decode(includedCustody.bytes)) as Map;
+    expect(included.remove('jobReview'), isNotNull);
+    original.remove('jobReview');
+    expect(canonicalJoinTest(included) == canonicalJoinTest(original), isTrue);
+    await _restoreReviewRows(f.aDb, initialRows);
+    f.aStore.states[slot] = initialCustody;
     final next = await disableSync(f);
     await next.a.syncNow();
     expect(
@@ -523,7 +667,7 @@ void main() {
     final received = await a.jobAuthorityReview(owner: f.owner, jobId: job);
     expect(received.status, JobReviewStatus.authorityReview);
     expect(received.operationBytes, admitted.operationBytes);
-    // The detached proof is delivered after a competing decision on A,
+    // The other branch's proof is delivered after a competing decision on A,
     // before that decision on B. Neither arrival order wins a conflict.
     final decision = await a.decideJobReview(
       owner: f.owner,
@@ -532,6 +676,9 @@ void main() {
       reason: 'Conflicting order',
     );
     final b = f.bEnrollment;
+    expect((await read()).status, JobReviewStatus.refused);
+    final refusedRows = await _reviewRows(f.aDb);
+    final refusedCustody = f.aStore.states[slot]!;
     await a.acceptJobReviewProof(owner: f.owner, jobId: job, proof: inclusion);
     for (final proof in [inclusion, decision, inclusion, decision]) {
       await b.acceptJobReviewProof(
@@ -554,6 +701,21 @@ void main() {
 
     await check(a);
     await check(b);
+    final conflictRows = await _reviewRows(f.aDb);
+    final conflictCustody = f.aStore.states[slot]!;
+    expect(conflictCustody.revision, isNot(refusedCustody.revision));
+    // Both earlier witnesses are authentic. Neither can stand in for the
+    // current witness on its own, even if all retained signatures are valid.
+    await _restoreReviewRows(f.aDb, refusedRows);
+    await _expectReviewHeld(a, job);
+    expect(f.aStore.states[slot]!.revision, conflictCustody.revision);
+    await _restoreReviewRows(f.aDb, conflictRows);
+    await check(a);
+    f.aStore.states[slot] = refusedCustody;
+    await _expectReviewHeld(a, job);
+    expect(f.aStore.states[slot]!.revision, refusedCustody.revision);
+    f.aStore.states[slot] = conflictCustody;
+    await check(a);
     await f.reopenB();
     await f.bEnrollment.signIn('1234');
     await check(f.bEnrollment);
@@ -571,6 +733,22 @@ void main() {
       await installation.start(reopened);
       final fresh = CompanyEnrollment(installation: installation, db: reopened);
       await fresh.signIn('1234');
+      await check(fresh);
+      // Remove only the refusal after restart. The surviving inclusion would
+      // otherwise confer a positive outcome on an unresolved conflict.
+      final refusal = conflictRows.singleWhere((r) => r.value == decision);
+      expect(await reopened.delete(reopened.appSettings).delete(refusal), 1);
+      await _expectReviewHeld(fresh, job);
+      await reopened.into(reopened.appSettings).insert(refusal);
+      await check(fresh);
+      for (final proof in [inclusion, decision]) {
+        await fresh.acceptJobReviewProof(
+          owner: fresh.currentSession!,
+          jobId: job,
+          proof: proof,
+        );
+      }
+      expect(await _reviewRows(reopened), conflictRows);
       await check(fresh);
       expect(
         await reopened.select(reopened.companyJobs).get(),
