@@ -552,43 +552,68 @@ final class EnrolledReset {
       return custody;
     }
 
-    final request = await retired._policyWriter(() async {
-      final custody = await check();
-      final record = install._record!;
-      final signed = await _signJoin(install, {
-        'v': 1,
-        'id': const Uuid().v4(),
-        'binding': _joinDigest(record.binding),
-        'company': custody.company,
-        'shop': custody.shop,
-        'facts': custody.factsCommitment,
-        'device': custody.device,
-        'grant': custody.grant,
-        'key': base64Encode(record.identity.publicKey),
-        'certificate': custody.values['certificate'],
-        'membership': custody.intent,
-        'attempts': custody.attempts,
-        'accounts': await _resetAccounts(retired),
-        'path': record.storePathFingerprint,
-        'destination': path,
-        'archive': await _archiveDigest(retired.db),
-      }, _resetDomain);
-      await retired.db.settingsDao.setSetting(
-        _resetRequestKey,
-        _securityCanonical(signed),
+    // Serialize draft selection with cancellation and with new reservations.
+    // Each SQLite transaction accesses only its own database. Release the
+    // member writer before consulting any issuer tables.
+    final request = await issuer._policyWriter(() async {
+      await issuer._requireUserAdministrator(issuerOwner);
+      final slot = await _reservation(issuer.installation);
+      final request = await retired._policyWriter(() async {
+        final custody = await check();
+        final record = install._record!;
+        final resume =
+            slot != null &&
+            slot.value['certificate'] == custody.values['certificate'];
+        final existing = resume
+            ? await _settingObject(retired.db, _resetRequestKey)
+            : null;
+        final signed = await _signJoin(install, {
+          'v': 1,
+          'id': existing == null
+              ? const Uuid().v4()
+              : _requestBody(existing)['id'],
+          'binding': _joinDigest(record.binding),
+          'company': custody.company,
+          'shop': custody.shop,
+          'facts': custody.factsCommitment,
+          'device': custody.device,
+          'grant': custody.grant,
+          'key': base64Encode(record.identity.publicKey),
+          'certificate': custody.values['certificate'],
+          'membership': custody.intent,
+          'attempts': custody.attempts,
+          'accounts': await _resetAccounts(retired),
+          'path': record.storePathFingerprint,
+          'destination': path,
+          'archive': await _archiveDigest(retired.db),
+        }, _resetDomain);
+        if (existing != null) {
+          if (_joinDigest(existing) != slot?.value['digest'] ||
+              _securityCanonical(existing) != _securityCanonical(signed)) {
+            throw const CompanyBootstrapRefusal(
+              'Cancel the earlier reset reservation before changing the request',
+            );
+          }
+          return existing;
+        }
+        await retired.db.settingsDao.setSetting(
+          _resetRequestKey,
+          _securityCanonical(signed),
+        );
+        return signed;
+      });
+      await afterStep?.call(EnrolledResetStep.journal);
+      if (!identical(retired.currentSession, memberOwner)) _resetRefused();
+      final source = install._record!;
+      final reservation = (
+        record: source,
+        request: request,
+        digest: _joinDigest(request),
+        trust: source.companyTrust!,
       );
-      return signed;
+      await _reserve(issuerOwner, reservation);
+      return request;
     });
-    await afterStep?.call(EnrolledResetStep.journal);
-    if (!identical(retired.currentSession, memberOwner)) _resetRefused();
-    final source = install._record!;
-    final reservation = (
-      record: source,
-      request: request,
-      digest: _joinDigest(request),
-      trust: source.companyTrust!,
-    );
-    await issuer._policyWriter(() => _reserve(issuerOwner, reservation));
     await retired._policyWriter(() async {
       await CompanyBootstrap.preflightFreshShop(destination);
       if (await destination.settingsDao.getSetting(kInstallationBindingKey) !=

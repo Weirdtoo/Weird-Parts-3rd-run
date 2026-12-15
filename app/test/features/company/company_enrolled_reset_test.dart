@@ -13,6 +13,7 @@ import 'company_created_job_sync_test.dart' show openSyncPair;
 import 'company_join_test.dart'
     show
         JoinFixture,
+        JoinActivationStore,
         activateFixtureB,
         advanceJoinFloor,
         enrollAdditionalFixtureC,
@@ -264,6 +265,13 @@ void main() {
       final f = run.f;
       final refusal = throwsA(isA<CompanyBootstrapRefusal>());
       final signedIn = await signInJoinOwner(f.bEnrollment);
+      final other = await enrollAdditionalFixtureC(f);
+      final (rc, ic) = await joinChannels();
+      await CompanyJoin(enrollment: run.issuer).acknowledgeJoin(
+        ic,
+        await CompanyJoin(enrollment: other).activationAcknowledgment(rc),
+        ownerSession: f.owner,
+      );
       final abandon = EnrolledReset(
         issuer: run.issuer,
         retired: f.bEnrollment,
@@ -286,6 +294,10 @@ void main() {
       f.bStore.beforeWrite = null;
       expect(owner.isValid, isTrue);
       final draft = f.aStore.states['${f.a.namespace}.reserve']!.revision;
+      // A second interruption between journal and reservation must leave
+      // the first signed request usable for cancellation on cold restart.
+      await expectLater(abandon.fence(owner, issuerOwner: f.owner), refusal);
+      expect(f.aStore.states['${f.a.namespace}.reserve']!.revision, draft);
       await f.reopenB();
       await run.reopenIssuer();
       final fresh = await signInJoinOwner(f.bEnrollment);
@@ -297,6 +309,31 @@ void main() {
       );
       expect(f.b.canUseCompanyOperations, isTrue);
       await expectLater(run.reset.retire(a), refusal);
+      final thirdDb = _open(File('${f.root.path}/other-replacement.sqlite'));
+      addTearDown(thirdDb.close);
+      final third = EnrolledReset(
+        issuer: run.issuer,
+        retired: other,
+        destination: thirdDb,
+      );
+      final thirdOwner = await signInJoinOwner(other);
+      final otherStore = other.installation.store as JoinActivationStore;
+      otherStore.beforeWrite = (slot) {
+        if (slot == other.installation.namespace) throw stop;
+      };
+      await expectLater(
+        third.fence(thirdOwner, issuerOwner: a),
+        throwsA(same(stop)),
+      );
+      otherStore.beforeWrite = null;
+      await third.cancelReservation(thirdOwner, issuerOwner: a);
+      expect(thirdOwner.isValid, isTrue);
+      expect(
+        run.issuer.installation.knownSecurityFloors.keys.where(
+          (key) => key.startsWith('retirement.'),
+        ),
+        isEmpty,
+      );
       await run.reset.fence(fresh, issuerOwner: a);
       await expectLater(
         run.reset.cancelReservation(fresh, issuerOwner: a),
