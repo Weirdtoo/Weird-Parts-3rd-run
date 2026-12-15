@@ -696,6 +696,12 @@ void main() {
       expect(await db.select(db.jobs).get(), hasLength(1));
       expect(await db.select(db.companyAuthorityFacts).get(), isEmpty);
       expect(await db.select(db.companyBootstrapWitnesses).get(), isEmpty);
+      expect(
+        (await db.select(db.appSettings).get()).where(
+          (row) => row.key.startsWith('local_company_authority_saved_v1.'),
+        ),
+        isEmpty,
+      );
       expect(destination.existsSync(), isFalse);
     },
   );
@@ -861,6 +867,12 @@ void main() {
         isEmpty,
       );
       expect(
+        (await targetDb.select(targetDb.appSettings).get()).where(
+          (row) => row.key.startsWith('local_company_authority_saved_v1.'),
+        ),
+        isEmpty,
+      );
+      expect(
         await targetDb.select(targetDb.companyBootstrapWitnesses).get(),
         isEmpty,
       );
@@ -922,7 +934,18 @@ void main() {
       expect(protected['recoverySeed'], isNull);
       expect(recoveryFile.existsSync(), isTrue);
       expect(await target.readStatus(), CompanyBootstrapStatus.active);
-      expect((await target.signIn('0123')).isValid, isTrue);
+      final recoveredOwner = await target.signIn('0123');
+      expect(recoveredOwner.isValid, isTrue);
+      final observations = (await targetDb.select(targetDb.appSettings).get())
+          .where(
+            (row) => row.key.startsWith('local_company_authority_saved_v1.'),
+          );
+      expect(recoveredOwner.authorityNotice.version, 2);
+      expect(
+        recoveredOwner.authorityNotice.savedAt,
+        DateTime.parse(observations.single.value),
+        reason: 'Only the active root gets a local time, never its lineage.',
+      );
       expect(
         (await targetInstallation.readCompanyTrust(targetDb))!.authorityVersion,
         2,

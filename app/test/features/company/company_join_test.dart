@@ -503,6 +503,49 @@ Future<CompanyEnrollment> enrollAdditionalFixtureC(JoinFixture f) async {
 }
 
 void main() {
+  test(
+    'authority save time belongs to the local store and survives cold Join',
+    () async {
+      final f = await JoinFixture.create();
+      final issuer = f.owner.authorityNotice;
+      expect(issuer.version, 1);
+      expect(issuer.savedAt?.isUtc, isTrue);
+      await activateFixtureB(f, acknowledge: true);
+      final first = (await f.bEnrollment.signIn('1234')).authorityNotice;
+      expect(first.version, issuer.version);
+      expect(first.savedAt?.isUtc, isTrue);
+      await f.reopenB();
+      expect((await f.bEnrollment.signIn('1234')).authorityNotice, first);
+
+      const prefix = 'local_company_authority_saved_v1.';
+      final aTime = (await f.aDb.select(f.aDb.appSettings).get()).singleWhere(
+        (row) => row.key.startsWith(prefix),
+      );
+      final bTime = (await f.bDb.select(f.bDb.appSettings).get()).singleWhere(
+        (row) => row.key.startsWith(prefix),
+      );
+      expect(bTime.key, isNot(aTime.key));
+      expect(DateTime.parse(bTime.value), first.savedAt);
+      await f.bEnrollment.signOut();
+      await (f.bDb.delete(
+        f.bDb.appSettings,
+      )..where((row) => row.key.equals(bTime.key))).go();
+      await f.bDb.settingsDao.setSetting(aTime.key, aTime.value);
+      final legacy = await f.bEnrollment.signIn('1234');
+      expect(legacy.authorityNotice, (version: 1, savedAt: null));
+      expect(await f.bDb.settingsDao.getSetting(bTime.key), isNull);
+
+      for (final invalid in ['unknown', '2026-02-30T12:00:00.000Z']) {
+        await f.bEnrollment.signOut();
+        await f.bDb.settingsDao.setSetting(bTime.key, invalid);
+        final session = await f.bEnrollment.signIn('1234');
+        expect(session.isValid, isTrue);
+        expect(session.authorityNotice, (version: 1, savedAt: null));
+        expect(await f.bDb.settingsDao.getSetting(bTime.key), invalid);
+      }
+    },
+  );
+
   test('final ACK rejects unrelated C floor plus same-instance reconcile with current authority guard', () async {
     final f = await JoinFixture.create();
     await activateFixtureB(f);

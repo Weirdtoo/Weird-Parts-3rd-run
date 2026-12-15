@@ -1468,6 +1468,7 @@ final class CompanyJoin {
               ),
             );
       }
+      await _recordAuthorityTime(db, held, proof.trust.factsCommitment);
       final certificate =
           (jsonDecode(proof.member.certificateBytes!) as Map)['body'] as Map;
       await db
