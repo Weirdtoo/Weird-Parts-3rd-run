@@ -22,4 +22,12 @@ final class _InProcessLink implements DiscoveryLink {
   void close() => _closed = true;
 }
 
-Future<void> main() => serveDiscovery(_InProcessLink(), stdin, stdout);
+Future<void> main() async {
+  try {
+    await serveDiscovery(_InProcessLink(), stdin, stdout.nonBlocking);
+  } on StateError {
+    // A pipe write can still own a native I/O thread after the bounded
+    // exchange has closed its link. Only this standalone test process exits.
+    exit(1);
+  }
+}
