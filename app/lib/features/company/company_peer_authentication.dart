@@ -164,14 +164,32 @@ final class HeldPeerCreateContext {
     }
     _createActor = actor;
     validateAuthorization(assertion);
+    final currentVersion = currentUser.user['credential'] as int;
+    final reportedVersion = actor.user['credential'] as int;
+    if (account.isCurrentState &&
+        account.isDisabled &&
+        currentVersion == reportedVersion) {
+      // A terminal successor increments the signed sequence, not the PIN
+      // version. Only its exact active predecessor can explain this change.
+      // The terminal certificate itself was never an authorization to create.
+      final terminal = await enrollment._currentUserState(account);
+      final prior = await CompanyUserStateCertificate.verify(
+        certificate,
+        db: enrollment.db,
+        trust: _trust,
+        floors: _floors,
+      );
+      if (terminal.validateSuccessor(prior) !=
+          CompanyUserStateTransition.disabled) {
+        throw const CompanyBootstrapRefusal('Invalid terminal predecessor');
+      }
+      return true;
+    }
     if (account.certificate != certificate &&
-        (currentUser.user['credential'] as int) <=
-            (actor.user['credential'] as int)) {
+        currentVersion <= reportedVersion) {
       throw const CompanyBootstrapRefusal('Conflicting current user epoch');
     }
-    return account.isDisabled ||
-        (currentUser.user['credential'] as int) >
-            (actor.user['credential'] as int);
+    return account.isDisabled || currentVersion > reportedVersion;
   }
 
   Future<void> admitCreateActor(Map<String, Object?> proof) async {
@@ -532,7 +550,7 @@ final class CompanyPeerAuthentication {
                     row.companyId.equals(trust.companyId.value) &
                     row.issuerDeviceId.equals(custody.device) &
                     row.proofCommitment.equals(
-                        selected._membership.proofCommitment,
+                      selected._membership.proofCommitment,
                     ),
               ))
               .getSingle();
