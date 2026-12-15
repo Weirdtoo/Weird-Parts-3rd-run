@@ -100,7 +100,7 @@ Future<ResolvedCompanyUserAuthority> _resolveActiveUserAuthority(
             installation.identity!.id.value,
             installation.identity!.generation.value,
             base64Encode(installation.identity!.publicKey),
-            installation.receivingStoreGeneration!.value,
+            installation._record!.enrollmentStore,
           ])) {
     throw const CompanyBootstrapRefusal('Current user account unavailable');
   }
@@ -179,6 +179,9 @@ extension CompanyUserDisable on CompanyEnrollment {
     if (account == null) return null;
     final user = await _checkUserAccount(account, requireActive: false);
     final disable = account.disable;
+    final receipt = account.isCurrentState
+        ? account.values['r']
+        : disable?.receipt;
     return CompanyUserLifecycleStatus._(
       user.user['id'] as String,
       user._body['name'] as String,
@@ -187,9 +190,8 @@ extension CompanyUserDisable on CompanyEnrollment {
       account.isCurrentState
           ? ((account.values['o'] as List?)?[2] as String?)
           : (disable?.target?[1] as String?),
-      account.isCurrentState
-          ? account.values['r'] != null
-          : disable?.receipt != null,
+      receipt != null &&
+          await _historicalUserStore(installation, db, receipt) == null,
       user.user['credential'] as int,
       user.user['permission'] as int,
       account.encode().length,

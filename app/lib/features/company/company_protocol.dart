@@ -334,7 +334,10 @@ sealed class CompanySession {
     this._authoritySnapshot,
     this._membershipSnapshot,
     this.authorityNotice,
-  ) : _clock = Stopwatch()..start();
+  ) : _clock = Stopwatch()..start() {
+    _businessGeneration = _owner.installation.receivingStoreGeneration?.value;
+  }
+  late final String? _businessGeneration;
 
   final CompanyEnrollment _owner;
   final CompanyIdentity identity;
@@ -350,6 +353,7 @@ sealed class CompanySession {
 
   bool get isValid =>
       !_revoked &&
+      _businessSessionLive(_owner.installation, _businessGeneration) &&
       !_owner.installation._retired &&
       identical(_owner._session, this) &&
       _clock.elapsed < const Duration(hours: 8) &&
@@ -597,7 +601,10 @@ final class CompanyEnrollment {
     if (identical(_session, session)) _session = null;
   }
 
-  Future<OwnerSession> signIn(String pin) async {
+  Future<OwnerSession> signIn(String pin) =>
+      _signInOwner(pin, installation.receivingStoreGeneration?.value);
+
+  Future<OwnerSession> _signInOwner(String pin, String? submittedStore) async {
     final releasingPriorSession = signOut();
     final epoch = _authenticationEpoch;
     await releasingPriorSession;
@@ -606,6 +613,7 @@ final class CompanyEnrollment {
       throw const CompanyBootstrapRefusal('Company is not active');
     }
     await _checkBinding(custody, requireActive: true);
+    if (!_businessSessionLive(installation, submittedStore)) _businessRefusal();
     if (!await _verifyPin(custody, pin)) {
       throw const CompanyBootstrapRefusal('Administrator PIN refused');
     }
@@ -618,7 +626,9 @@ final class CompanyEnrollment {
     if (confirmedCustody == null || confirmedCustody.status != 'active') {
       throw const CompanyBootstrapRefusal('Company authority is unavailable');
     }
-    if (epoch != _authenticationEpoch) {
+    await _checkLoginGeneration(installation, submittedStore);
+    if (epoch != _authenticationEpoch ||
+        !_businessSessionLive(installation, submittedStore)) {
       throw const CompanyBootstrapRefusal(
         'Administrator sign-in was cancelled',
       );
@@ -1145,7 +1155,7 @@ final class CompanyEnrollment {
     });
     if (custody.installation != identity.id.value ||
         custody.generation != identity.generation.value ||
-        custody.storeGeneration != record.storeGeneration.value ||
+        custody.storeGeneration != record.enrollmentStore ||
         base64Encode(actualPublic.bytes) != base64Encode(identity.publicKey) ||
         !(binding == record.binding ||
             (pendingContinuation &&
@@ -2827,7 +2837,7 @@ Future<bool> _companyCustodyReady(
       base64Encode(custodyRoot.bytes) == base64Encode(trust.rootKey) &&
       custody.installation == record.identity.id.value &&
       custody.generation == record.identity.generation.value &&
-      custody.storeGeneration == record.storeGeneration.value &&
+      custody.storeGeneration == record.enrollmentStore &&
       custody.factsCommitment == trust.factsCommitment &&
       witness != null &&
       witness.bootstrapId == custody.intent &&

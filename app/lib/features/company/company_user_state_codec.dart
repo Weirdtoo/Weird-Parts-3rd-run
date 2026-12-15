@@ -236,7 +236,7 @@ final class CompanyUserStateRecord {
             installation.identity!.id.value,
             installation.identity!.generation.value,
             base64Encode(installation.identity!.publicKey),
-            installation.receivingStoreGeneration!.value,
+            installation._record!.enrollmentStore,
           ])) {
         throw const CompanyBootstrapRefusal('User state installation differs');
       }
@@ -284,7 +284,8 @@ final class CompanyUserStateRecord {
                 installation: installation,
                 trust: trust,
               ),
-              installation.receivingStoreGeneration!.value,
+              await _historicalUserStore(installation, db, value['r']) ??
+                  installation.receivingStoreGeneration!.value,
             );
         final target = outgoing as List;
         final source = target[0] == 0 ? local : target.skip(2).toList();

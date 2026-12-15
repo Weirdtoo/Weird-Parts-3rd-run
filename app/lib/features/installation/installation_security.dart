@@ -3,8 +3,10 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:cryptography/cryptography.dart';
+import 'package:image/image.dart' as img;
 import 'package:drift/drift.dart';
 import 'package:crypto/crypto.dart' as hashes;
 import 'package:path/path.dart' as p;
@@ -13,6 +15,8 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../data/app_database.dart';
+import '../backup/backup_codec.dart';
+import '../catalog/part_photo_store.dart';
 import '../company/company_bootstrap.dart';
 import '../company/company_store_markers.dart';
 import '../company/src/join_proof_verifier.dart';
@@ -70,6 +74,8 @@ part '../company/company_protocol.dart';
 part '../company/company_users.dart';
 part '../company/company_administration.dart';
 part '../company/company_checkpoint.dart';
+part '../company/company_photo.dart';
+part '../company/company_business_restore.dart';
 part '../company/company_enrolled_reset.dart';
 part '../company/company_authority_fork.dart';
 part '../company/company_user_initial_provision.dart';
@@ -107,6 +113,7 @@ enum InstallationActivation {
   active,
   needsRecovery,
   rejoining,
+  restoring,
 }
 
 enum InstallationReadiness { unsupported, unavailable, needsRecovery, ready }
@@ -1007,6 +1014,7 @@ void _requireRecoveryCapacity(
       record.storeGeneration,
       retained,
       companyTrust: trust,
+      business: record.business,
       storePathFingerprint: digest,
       pendingCommand: family == null
           ? null
@@ -1040,6 +1048,7 @@ class _InstallationRecord {
     this.storeGeneration,
     this.floors, {
     this.previousStoreGeneration,
+    this.business,
     this.companyTrust,
     this.pendingCommand,
     this.storePathFingerprint,
@@ -1050,6 +1059,9 @@ class _InstallationRecord {
   final ReceivingStoreGeneration storeGeneration;
   final Map<String, int> floors;
   final ReceivingStoreGeneration? previousStoreGeneration;
+  // Enrollment stays anchored to its original store across business restores.
+  final _BusinessHead? business;
+  String get enrollmentStore => business?.anchor ?? storeGeneration.value;
   final CompanyTrustAnchor? companyTrust;
   final CompanyCommandIntent? pendingCommand;
   final String? storePathFingerprint;
@@ -1064,6 +1076,7 @@ class _InstallationRecord {
         previousStoreGeneration: activation == InstallationActivation.active
             ? null
             : previousStoreGeneration,
+        business: business,
         companyTrust: companyTrust,
         pendingCommand: pendingCommand,
         storePathFingerprint: storePathFingerprint,
@@ -1090,7 +1103,9 @@ class _InstallationRecord {
   Uint8List _encode({required bool compact}) => Uint8List.fromList(
     utf8.encode(
       jsonEncode({
-        'v': companyTrust == null
+        'v': business != null
+            ? (compact ? 5 : 4)
+            : companyTrust == null
             ? 1
             : compact
             ? 3
@@ -1104,6 +1119,7 @@ class _InstallationRecord {
         'store': storeGeneration.value,
         'floors': compact ? _compactFloors(floors) : floors,
         'previousStore': previousStoreGeneration?.value,
+        if (business != null) 'business': [business!.anchor, business!.journal],
         if (companyTrust != null) 'companyTrust': companyTrust!.encode(),
         if (companyTrust != null) 'pendingCommand': pendingCommand?.encode(),
         if (companyTrust != null) 'storePath': storePathFingerprint,
@@ -1118,8 +1134,9 @@ class _InstallationRecord {
     final value = jsonDecode(utf8.decode(bytes));
     if (value is! Map<String, dynamic> ||
         !((value['v'] == 1 && value.length == 10) ||
-            ((value['v'] == 2 || value['v'] == 3) &&
-                value.length == 13 &&
+            (((const [2, 3].contains(value['v']) && value.length == 13) ||
+                    (const [4, 5].contains(value['v']) &&
+                        value.length == 14)) &&
                 value['storePath'] is String &&
                 RegExp(r'^[a-f0-9]{64}$')
                     .hasMatch(value['storePath'] as String)))) {
@@ -1141,7 +1158,10 @@ class _InstallationRecord {
       return decoded;
     }
 
-    final compact = value['v'] == 3;
+    final compact = value['v'] == 3 || value['v'] == 5;
+    final business = const [4, 5].contains(value['v'])
+        ? _decodeBusinessHead(value['business'])
+        : null;
     final rawFloors = compact
         ? _expandFloors(value['floors'])
         : value['floors'];
@@ -1168,6 +1188,7 @@ class _InstallationRecord {
       InstallationActivation.values.byName(value['activation'] as String),
       ReceivingStoreGeneration(id('store')),
       Map.unmodifiable(floors),
+      business: business,
       previousStoreGeneration: value['previousStore'] == null
           ? null
           : ReceivingStoreGeneration(id('previousStore')),
@@ -1183,7 +1204,7 @@ class _InstallationRecord {
     );
     // Reject aliases, unused dictionary entries, duplicate JSON keys and
     // noncanonical encodings, including v3 when the original form fits.
-    if (compact && !listEquals(decoded.encode(), bytes)) {
+    if ((compact || business != null) && !listEquals(decoded.encode(), bytes)) {
       throw const FormatException('Noncanonical compact installation state');
     }
     return decoded;
@@ -1341,6 +1362,7 @@ class InstallationSecurity {
         record.storeGeneration,
         record.floors,
         companyTrust: record.companyTrust,
+        business: record.business,
         pendingCommand: held,
         storePathFingerprint: record.storePathFingerprint,
       ),
@@ -1413,6 +1435,7 @@ class InstallationSecurity {
         record.storeGeneration,
         record.floors,
         companyTrust: record.companyTrust,
+        business: record.business,
         pendingCommand: sealed,
         storePathFingerprint: record.storePathFingerprint,
       ),
@@ -1455,6 +1478,9 @@ class InstallationSecurity {
         );
       } else {
         _record = _InstallationRecord.decode(_persisted!.bytes);
+        if (_record!.activation == InstallationActivation.restoring) {
+          await _finishBusinessRestore(this, db);
+        }
       }
       await reconcile(db);
     } on MissingPluginException {
@@ -1516,6 +1542,14 @@ class InstallationSecurity {
     final record = _InstallationRecord.decode(persisted.bytes);
     _record = record;
     identity = record.identity;
+    if (record.activation == InstallationActivation.restoring) {
+      _activeCompanyChannel?.close();
+      failure = 'Reopen to finish the pending company restore.';
+      return;
+    }
+    if (record.companyTrust != null) {
+      await _checkBusinessHead(this, db, record);
+    }
     if (record.floors.keys.any((k) => k.startsWith('fence.')) ||
         record.companyTrust != null &&
             (await db.settingsDao.getSetting(_resetFenceKey) != null ||
@@ -1652,6 +1686,7 @@ class InstallationSecurity {
             next.storeGeneration,
             next.floors,
             companyTrust: next.companyTrust,
+            business: next.business,
             storePathFingerprint: next.storePathFingerprint,
           ),
           expectedRevision: current.revision,

@@ -12,6 +12,7 @@ import 'package:wired_parts/features/catalog/catalog_repository.dart';
 import 'package:wired_parts/features/catalog/part_photo_store.dart';
 import 'package:wired_parts/features/company/company_store_markers.dart';
 import 'package:wired_parts/features/edit_drafts/edit_drafts.dart';
+import 'package:wired_parts/features/jobs/job_line_qty.dart';
 import 'package:wired_parts/features/jobs/jobs_repository.dart';
 import 'package:wired_parts/features/warehouse/warehouse_repository.dart';
 
@@ -388,21 +389,26 @@ void main() {
 
     final jobs = JobsRepository(db, shop.deviceId);
     final lineId = fixture.nativeId('material', 'MAT-001-01');
-    final line = (await jobs.getJobLine(lineId))!;
-    expect(line.jobId, fixture.nativeId('job', 'JOB-001'));
+    final afciId = fixture.nativeId('material', 'MAT-001-04');
     final supplier = fixture.nativeId('supplier', 'home-depot');
-    await jobs.updateLine(
-      lineId: lineId,
-      partId: line.partId,
-      brandVersionId: line.brandVersionId,
-      customName: line.customName,
-      customNotes: line.customNotes,
-      neededQty: 5,
-      shopPullQty: 4,
-      uom: line.uom,
-      notes: line.notes,
-      splits: [(supplierId: supplier, qty: 1)],
-    );
+    // Keep the original Maple AFCI with one left, plus a distinct line
+    // where a one-unit supplier allocation accounts for the remainder.
+    for (final target in [lineId, afciId]) {
+      final line = (await jobs.getJobLine(target))!;
+      expect(line.jobId, fixture.nativeId('job', 'JOB-001'));
+      await jobs.updateLine(
+        lineId: target,
+        partId: line.partId,
+        brandVersionId: line.brandVersionId,
+        customName: line.customName,
+        customNotes: line.customNotes,
+        neededQty: 5,
+        shopPullQty: 4,
+        uom: line.uom,
+        notes: line.notes,
+        splits: [if (target == lineId) (supplierId: supplier, qty: 1)],
+      );
+    }
     final split = (await jobs.orderSplitsForLine(lineId)).single;
     expect(split.supplierId, supplier);
     expect(split.quantity, 1);
@@ -444,14 +450,39 @@ void main() {
     }
     final materials = await restored.select(restored.jobLines).get();
     expect(materials, hasLength(40));
-    final saved = materials.singleWhere((m) => m.id == lineId);
-    expect(
-      (saved.jobId, saved.partId, saved.brandVersionId, saved.uom),
-      (line.jobId, line.partId, line.brandVersionId, line.uom),
-    );
-    expect((saved.neededQty, saved.shopPullQty), (5, 4));
     final restoredJobs = JobsRepository(restored, cold.deviceId);
-    expect(await restoredJobs.orderSplitsForLine(lineId), [split]);
+    for (final entry in fixture.materials.entries) {
+      final source = entry.value;
+      final id = fixture.nativeId('material', entry.key);
+      final saved = materials.singleWhere((m) => m.id == id);
+      final variant = source['variant_id'] as String;
+      expect(saved.jobId, fixture.nativeId('job', source['job_id']));
+      expect(saved.partId, fixture.nativeId('part', variant));
+      expect(saved.brandVersionId, fixture.nativeId('brand-version', variant));
+      expect(saved.uom, source['stock_unit'] == 'each' ? 'ea' : 'ft');
+      if (id != lineId && id != afciId) {
+        expect(saved.neededQty, source['planned_qty']);
+        expect(
+          saved.shopPullQty,
+          source['issued_qty'] -
+              source['returned_qty'] +
+              source['reserved_qty'],
+        );
+        continue;
+      }
+      expect((saved.neededQty, saved.shopPullQty), (5, 4));
+      final allocations = await restoredJobs.orderSplitsForLine(id);
+      expect(allocations, [if (id == lineId) split]);
+      final qty = JobLineQty(
+        requested: saved.neededQty,
+        shop: saved.shopPullQty,
+        supplierSplits: [
+          for (final a in allocations)
+            JobSupplierSplit(supplierName: a.supplierId, qty: a.quantity),
+        ],
+      );
+      expect(qty.leftToPullOrder, id == afciId ? 1 : 0);
+    }
     expect(
       await restored.customSelect('PRAGMA foreign_key_check').get(),
       isEmpty,

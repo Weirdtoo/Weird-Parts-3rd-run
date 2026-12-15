@@ -364,7 +364,7 @@ final class CompanyRecoveryFork {
     if (trust == null ||
         local.installation != installed.identity.id.value ||
         local.generation != installed.identity.generation.value ||
-        local.storeGeneration != installed.storeGeneration.value ||
+        local.storeGeneration != installed.enrollmentStore ||
         local.factsCommitment != trust.factsCommitment ||
         installed.binding !=
             await _observer.db.settingsDao.getSetting(
