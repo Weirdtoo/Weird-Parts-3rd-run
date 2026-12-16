@@ -55,6 +55,7 @@ import '../job_line_commands/job_line_commands.dart'
         verifyJobNameReceipt,
         CreateJob,
         CreateJobAuthorization,
+        DesktopCreateCommit,
         CompanyJobCommands,
         CompanyJobSyncCommands,
         IncomingCreateJobOutcome,
@@ -67,6 +68,7 @@ import '../job_line_commands/job_line_commands.dart'
         decodeJobLineReceipt;
 
 part '../company/company_protocol.dart';
+part '../desktop_mcp/job_access.dart';
 part '../company/company_users.dart';
 part '../company/company_user_initial_provision.dart';
 part '../company/company_user_disable.dart';
@@ -293,6 +295,9 @@ Future<String> _companyCommandWitness(
     if (records.length > 2) {
       throw StateError('Create command recovery capacity reached');
     }
+    final desktopAudit = intent.family == CompanyCommandFamily.jobCreate
+        ? await db.settingsDao.getSetting(_desktopAuditKey(intent.receiptKey))
+        : null;
     final jobs = await (db.select(
       db.jobs,
     )..where((t) => t.id.equals(intent.lineId))).get();
@@ -301,6 +306,7 @@ Future<String> _companyCommandWitness(
           utf8.encode(
             _securityCanonical({
               'records': records.map((r) => r.toJson()).toList(),
+              'desktopAudit': ?desktopAudit,
               'jobs': jobs.map((r) => r.toJson()).toList(),
             }),
           ),
@@ -857,6 +863,8 @@ void validateInstallationNamespace(String namespace) {
   if (namespace.length > 64 ||
       !(namespace == 'production' ||
           namespace == 'production.company-custody' ||
+          namespace == 'production.desktop-grants' ||
+          namespace == 'production.desktop-head' ||
           userNamespace ||
           peerIntroductionNamespace ||
           RegExp(r'^synthetic\.[a-z0-9][a-z0-9._-]*$').hasMatch(namespace))) {
@@ -871,6 +879,8 @@ void validateInstallationNamespace(String namespace) {
 String companyCustodyNamespace(String baseNamespace) {
   validateInstallationNamespace(baseNamespace);
   if (baseNamespace.endsWith('.company-custody') ||
+      baseNamespace.endsWith('.desktop-grants') ||
+      baseNamespace.endsWith('.desktop-head') ||
       RegExp(r'\.(company-user|peer-intro)-[1-9][0-9]*$')
           .hasMatch(baseNamespace)) {
     throw ArgumentError.value(baseNamespace, 'baseNamespace');
