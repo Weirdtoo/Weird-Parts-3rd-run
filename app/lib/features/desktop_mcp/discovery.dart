@@ -71,59 +71,90 @@ const _capabilities = {'tools': <String, Object>{}};
 
 enum _Phase { fresh, initializing, awaitingReady, legacy, modern, failed }
 
-/// The packaged helper supplies its verified link and the two stdio streams.
-/// Do not wait for the app here. A cancellation may arrive on the next line.
-Future<void> serveDiscovery(
+/// A transport failure throws even if it happens during shutdown.
+enum DiscoveryShutdown { eof, terminated }
+
+/// Only a standalone helper supplies [terminate]. It never represents EOF.
+Future<DiscoveryShutdown> serveDiscovery(
   DiscoveryLink link,
   Stream<List<int>> input,
   IOSink output, {
   Future<void>? disconnected,
+  Future<void>? terminate,
 }) async {
   // A single writer owns add + flush. Queue work, not pre-authorized bytes,
   // so cancellation, expiry and endpoint changes still win while blocked.
   final writes = StreamController<void Function()>();
+  final stopped = Completer<DiscoveryShutdown?>();
   var queued = 0;
-  var failed = false;
   late final DesktopDiscovery server;
 
-  void stop([Object? error]) {
-    if (writes.isClosed) return;
-    failed = error != null;
+  void stop([DiscoveryShutdown? reason]) {
+    if (stopped.isCompleted) return;
+    // Closing the link may itself complete disconnected.
+    stopped.complete(reason);
     server.close();
     unawaited(writes.close());
   }
 
   void schedule(void Function() render) {
     if (writes.isClosed) return;
-    if (queued >= 32) return stop(StateError('Too many responses'));
+    if (queued >= 32) return stop();
     queued++;
     writes.add(render);
   }
 
+  Future<bool> writeAll() async {
+    try {
+      await for (final render in writes.stream) {
+        if (writes.isClosed) break;
+        queued--;
+        render();
+        await output.flush().timeout(server.timeout);
+      }
+      return true;
+    } catch (_) {
+      stop();
+      return false;
+    }
+  }
+
   server = DesktopDiscovery(link, output.add, schedule: schedule);
-  final subscription = input.listen(server.add, onDone: stop, onError: stop);
-  if (disconnected != null) {
+  final writer = writeAll();
+  StreamSubscription<List<int>>? subscription;
+  try {
     unawaited(
-      disconnected.then<void>(
-        (_) => stop(StateError('App disconnected')),
-        onError: (Object e) => stop(e),
+      disconnected?.then<void>((_) => stop(), onError: (Object _) => stop()),
+    );
+    unawaited(
+      terminate?.then<void>(
+        (_) => stop(DiscoveryShutdown.terminated),
+        onError: (Object _) => stop(),
       ),
     );
-  }
-  try {
-    await for (final render in writes.stream) {
-      if (writes.isClosed) break;
-      queued--;
-      render();
-      await output.flush().timeout(server.timeout);
-    }
+    subscription = input.listen(
+      server.add,
+      onDone: () => stop(DiscoveryShutdown.eof),
+      onError: (Object _) => stop(),
+    );
   } catch (_) {
-    failed = true;
-  } finally {
-    server.close();
-    await subscription.cancel();
+    stop();
   }
-  if (failed) throw StateError('Discovery transport unavailable');
+  final reason = await stopped.future;
+  // Start both cleanups now, within the same deadline. A pending flush must
+  // never delay cancellation of a pipe whose other end is still open.
+  try {
+    await Future.wait<void>([
+      if (subscription != null) Future<void>.sync(subscription.cancel),
+      writer.then<void>((ok) {
+        if (!ok) throw StateError('Write failed');
+      }),
+    ]).timeout(const Duration(seconds: 1));
+    if (reason != null && server._linkClosed) return reason;
+  } catch (_) {
+    // No private input or platform detail crosses the process boundary.
+  }
+  throw StateError('Discovery transport unavailable');
 }
 
 void _immediate(void Function() render) => render();
@@ -183,6 +214,7 @@ final class DesktopDiscovery {
   final _bytes = <int>[];
   var _phase = _Phase.fresh;
   bool _closed = false;
+  bool _linkClosed = false;
   bool _oversized = false;
   int _sequence = 0;
 
@@ -215,6 +247,7 @@ final class DesktopDiscovery {
     _pending.clear();
     try {
       _link.close();
+      _linkClosed = true;
     } catch (_) {
       // The helper has already discarded its state. Never log platform errors.
     }

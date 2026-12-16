@@ -19,6 +19,7 @@ const initialize = {
 };
 
 class _Link implements DiscoveryLink {
+  bool throwOnClose = false;
   bool throwOnRead = false;
   bool throwOnCancel = false;
   DiscoveryBinding? _current = binding;
@@ -56,7 +57,10 @@ class _Link implements DiscoveryLink {
   }
 
   @override
-  void close() => closed = true;
+  void close() {
+    closed = true;
+    if (throwOnClose) throw StateError('private-marker');
+  }
 }
 
 List<int> _frame(Object? message) => utf8.encode('${jsonEncode(message)}\n');
@@ -375,6 +379,184 @@ void main() {
     },
   );
 
+  for (final signalFirst in [true, false]) {
+    test(
+      'first stop wins with a pending reply (signal first: $signalFirst)',
+      () async {
+        final link = _Link();
+        final input = StreamController<List<int>>();
+        final output = _HeldSink();
+        final signal = Completer<void>();
+        final lost = Completer<void>();
+        final served = serveDiscovery(
+          link,
+          input.stream,
+          output,
+          terminate: signal.future,
+          disconnected: lost.future,
+        );
+        input.add(_modern(1, 'tools/list'));
+        await Future<void>.delayed(Duration.zero);
+        expect(link.requests, hasLength(1));
+        if (signalFirst) {
+          signal.complete();
+          await Future<void>.delayed(Duration.zero);
+          expect(input.isClosed, isFalse);
+          expect(input.hasListener, isFalse);
+          await input.close();
+        } else {
+          await input.close();
+          signal.complete();
+        }
+        lost.complete();
+        expect(
+          await served,
+          signalFirst ? DiscoveryShutdown.terminated : DiscoveryShutdown.eof,
+        );
+        expect(link.closed, isTrue);
+        link.accept(0);
+        await Future<void>.delayed(Duration.zero);
+        expect(output.messages, isEmpty);
+      },
+    );
+  }
+
+  test('stop discards queued replies and waits for the active flush', () async {
+    final link = _Link();
+    final input = StreamController<List<int>>();
+    final output = _HeldSink();
+    final signal = Completer<void>();
+    var returned = false;
+    final served = serveDiscovery(
+      link,
+      input.stream,
+      output,
+      terminate: signal.future,
+    ).whenComplete(() => returned = true);
+    input.add([..._modern(1, 'tools/call'), ..._modern(2, 'tools/call')]);
+    await Future<void>.delayed(Duration.zero);
+    expect(output.flushes, 1);
+    signal.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(link.closed, isTrue);
+    expect(input.hasListener, isFalse);
+    expect(returned, isFalse);
+    output.firstFlush.complete();
+    expect(await served, DiscoveryShutdown.terminated);
+    expect(output.messages.single['id'], 1);
+    await input.close();
+  });
+
+  test('termination cannot hide a failed final flush', () async {
+    final input = StreamController<List<int>>();
+    final signal = Completer<void>();
+    final output = _HeldSink();
+    final served = serveDiscovery(
+      _Link(),
+      input.stream,
+      output,
+      terminate: signal.future,
+    );
+    final checked = expectLater(served, throwsStateError);
+    input.add(_modern(1, 'tools/call'));
+    await Future<void>.delayed(Duration.zero);
+    expect(output.flushes, 1);
+    signal.complete();
+    await Future<void>.delayed(Duration.zero);
+    output.firstFlush.completeError(StateError('private-marker'));
+    await checked;
+    await input.close();
+  });
+
+  test('termination cannot leave a blocked writer waiting for stdin', () async {
+    final input = StreamController<List<int>>();
+    final signal = Completer<void>();
+    final output = _HeldSink();
+    final link = _Link();
+    final served = serveDiscovery(
+      link,
+      input.stream,
+      output,
+      terminate: signal.future,
+    );
+    final checked = expectLater(
+      served.timeout(const Duration(milliseconds: 1600)),
+      throwsStateError,
+    );
+    input.add([..._modern(1, 'tools/call'), ..._modern(2, 'tools/call')]);
+    await Future<void>.delayed(Duration.zero);
+    expect(output.flushes, 1);
+    signal.complete();
+    try {
+      await checked;
+      expect(input.hasListener, isFalse);
+      expect(link.closed, isTrue);
+    } finally {
+      output.firstFlush.complete();
+      await input.close();
+    }
+    expect(output.messages, hasLength(1));
+  });
+
+  test('failed input cancellation is redacted after a stop', () async {
+    final signal = Completer<void>();
+    final input = StreamController<List<int>>(
+      onCancel: () async => throw StateError('private-marker'),
+    );
+    final served = serveDiscovery(
+      _Link(),
+      input.stream,
+      _HeldSink(),
+      terminate: signal.future,
+    );
+    final checked = expectLater(
+      served,
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'redacted',
+          'Discovery transport unavailable',
+        ),
+      ),
+    );
+    signal.complete();
+    await checked;
+    await input.close();
+  });
+
+  test('a previous disconnect cannot become a clean signal exit', () async {
+    final lost = Completer<void>();
+    final signal = Completer<void>();
+    final input = StreamController<List<int>>();
+    final served = serveDiscovery(
+      _Link(),
+      input.stream,
+      _HeldSink(),
+      disconnected: lost.future,
+      terminate: signal.future,
+    );
+    final checked = expectLater(served, throwsStateError);
+    lost.complete();
+    signal.complete();
+    await checked;
+    await input.close();
+  });
+
+  test('a failed link close is never reported as normal shutdown', () async {
+    final link = _Link()..throwOnClose = true;
+    await expectLater(
+      serveDiscovery(link, const Stream<List<int>>.empty(), _HeldSink()),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'redacted',
+          'Discovery transport unavailable',
+        ),
+      ),
+    );
+    expect(link.closed, isTrue);
+  });
+
   test('shutdown bounds a stalled input cancellation', () async {
     final link = _Link();
     final lost = Completer<void>();
@@ -394,9 +576,13 @@ void main() {
     );
     final check = expectLater(
       served.timeout(const Duration(milliseconds: 1600)),
-      throwsA(isA<StateError>().having(
-        (e) => e.message, 'redacted', 'Discovery transport unavailable',
-      )),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'redacted',
+          'Discovery transport unavailable',
+        ),
+      ),
     );
     lost.complete();
     try {

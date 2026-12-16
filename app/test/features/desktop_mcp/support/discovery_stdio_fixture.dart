@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:wired_parts/features/desktop_mcp/discovery.dart';
 
+import '../../../../tool/discovery_process.dart';
+
 final class _InProcessLink implements DiscoveryLink {
   final _app = AppDiscovery((appBoot: 'test', connection: 'test'));
   bool _closed = false;
@@ -24,7 +26,14 @@ final class _InProcessLink implements DiscoveryLink {
 
 Future<void> main() async {
   try {
-    await serveDiscovery(_InProcessLink(), stdin, stdout.nonBlocking);
+    await withDiscoveryTermination(
+      (terminate) => serveDiscovery(
+        _InProcessLink(),
+        stdin,
+        stdout.nonBlocking,
+        terminate: terminate,
+      ),
+    );
   } on StateError {
     // A pipe write can still own a native I/O thread after the bounded
     // exchange has closed its link. Only this standalone test process exits.
