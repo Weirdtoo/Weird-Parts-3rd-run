@@ -375,6 +375,40 @@ void main() {
     },
   );
 
+  test('shutdown bounds a stalled input cancellation', () async {
+    final link = _Link();
+    final lost = Completer<void>();
+    final cancelled = Completer<void>();
+    final release = Completer<void>();
+    final input = StreamController<List<int>>(
+      onCancel: () {
+        cancelled.complete();
+        return release.future;
+      },
+    );
+    final served = serveDiscovery(
+      link,
+      input.stream,
+      _HeldSink(),
+      disconnected: lost.future,
+    );
+    final check = expectLater(
+      served.timeout(const Duration(milliseconds: 1600)),
+      throwsA(isA<StateError>().having(
+        (e) => e.message, 'redacted', 'Discovery transport unavailable',
+      )),
+    );
+    lost.complete();
+    try {
+      await cancelled.future.timeout(const Duration(seconds: 1));
+      expect(link.closed, isTrue);
+      await check;
+    } finally {
+      release.complete();
+      await input.close();
+    }
+  });
+
   test('a closed or failing input retires the verified link', () async {
     final link = _Link();
     final output = StreamController<List<int>>();
