@@ -76,8 +76,9 @@ enum _Phase { fresh, initializing, awaitingReady, legacy, modern, failed }
 Future<void> serveDiscovery(
   DiscoveryLink link,
   Stream<List<int>> input,
-  IOSink output,
-) async {
+  IOSink output, {
+  Future<void>? disconnected,
+}) async {
   // A single writer owns add + flush. Queue work, not pre-authorized bytes,
   // so cancellation, expiry and endpoint changes still win while blocked.
   final writes = StreamController<void Function()>();
@@ -101,6 +102,14 @@ Future<void> serveDiscovery(
 
   server = DesktopDiscovery(link, output.add, schedule: schedule);
   final subscription = input.listen(server.add, onDone: stop, onError: stop);
+  if (disconnected != null) {
+    unawaited(
+      disconnected.then<void>(
+        (_) => stop(StateError('App disconnected')),
+        onError: (Object e) => stop(e),
+      ),
+    );
+  }
   try {
     await for (final render in writes.stream) {
       if (writes.isClosed) break;
