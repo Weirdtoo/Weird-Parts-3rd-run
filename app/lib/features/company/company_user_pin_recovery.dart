@@ -128,7 +128,7 @@ extension CompanyUserPinRecovery on CompanyEnrollment {
     await _checkUserAccount(latest!);
     await _requireUserAdministrator(owner);
     await _reconcileUserPinState(
-      await _writeUserAccount(
+      await _writeAuthorityChange(
         _UserAccount.decode(
           next.change({'a': latest.attempts}).encode(),
           revision: latest.revision,
@@ -569,7 +569,7 @@ extension CompanyUserPinRecovery on CompanyEnrollment {
       }
       await _checkUserAccount(latest);
       await _requireUserAdministrator(owner);
-      final saved = await _writeUserAccount(
+      final saved = await _writeAuthorityChange(
         _UserAccount.decode(
           next.encode(),
           revision: latest.revision,

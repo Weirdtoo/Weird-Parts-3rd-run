@@ -1710,6 +1710,14 @@ Future<_JoinProvision> _validateJoinProvision(
     throw const CompanyBootstrapRefusal('Unsupported Join floors');
   }
   final floors = Map<String, int>.from(rawFloors);
+  if (_isRegisteredSuccessor(authority)) {
+    final signed = _strictCompanyFloors(_rotationOf(authority)['floors']);
+    if (signed.entries.any((e) => (floors[e.key] ?? -1) < e.value)) {
+      throw const CompanyBootstrapRefusal(
+        'Join omits a registered authority floor',
+      );
+    }
+  }
   for (final known in installation.knownSecurityFloors.entries) {
     if (known.value > (floors[known.key] ?? 0)) floors[known.key] = known.value;
   }
