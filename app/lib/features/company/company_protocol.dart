@@ -54,7 +54,15 @@ final class _CompanyCustody {
     if (raw is! Map<String, dynamic>) {
       throw const FormatException('Invalid company custody');
     }
-    const ownerKeys = <String>{
+    final hasReview = raw.containsKey('jobReview');
+    if (hasReview) {
+      _joinHash(raw['jobReview']);
+      if (raw['status'] != 'active') {
+        throw const FormatException('Inactive Job review history');
+      }
+    }
+    final ownerKeys = <String>{
+      if (hasReview) 'jobReview',
       'v',
       'status',
       'company',
@@ -81,7 +89,8 @@ final class _CompanyCustody {
       'authority',
       'source',
     };
-    const memberKeys = <String>{
+    final memberKeys = <String>{
+      if (hasReview) 'jobReview',
       'v',
       'status',
       'company',
@@ -978,15 +987,26 @@ final class CompanyEnrollment {
         : _CompanyCustody.decode(state.bytes, revision: state.revision);
   }
 
-  Future<_CompanyCustody> _writeCustody(_CompanyCustody next) async {
+  Future<_CompanyCustody> _writeCustody(
+    _CompanyCustody next, {
+    bool confirmLostReply = false,
+  }) async {
     final revision = const Uuid().v4();
     final bytes = next.encode();
-    await installation.store.compareAndSwapState(
-      _namespace,
-      expectedRevision: next.revision,
-      nextRevision: revision,
-      bytes: bytes,
-    );
+    try {
+      await installation.store.compareAndSwapState(
+        _namespace,
+        expectedRevision: next.revision,
+        nextRevision: revision,
+        bytes: bytes,
+      );
+    } catch (_) {
+      if (!confirmLostReply) rethrow;
+      final result = await installation.store.readState(_namespace);
+      if (result?.revision != revision || !listEquals(result?.bytes, bytes)) {
+        rethrow;
+      }
+    }
     return _CompanyCustody.decode(bytes, revision: revision);
   }
 
