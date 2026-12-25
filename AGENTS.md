@@ -9,6 +9,48 @@ These project instructions supplement the user's universal operating doctrine. F
 - Keep one functional milestone per builder and one coordinated integration path to the intended `main` or release branch. Continue owning pending PRs alongside that milestone. Open new PRs when the authorized goal or a necessary repair needs them; avoid competing writers, duplicate work and unnecessary stacks.
 - Use a short-lived branch unless a stack is necessary for a real dependency. For each stack, record the bottom-to-top landing order, owner, base, destination and acceptance gates in the governing issue. A merge into a feature branch is intermediate integration, not delivery.
 
+## Coordinate dedicated coding chats
+
+- Use BoardMark as the shared work queue. Link each assignment to its governing GitHub issue. Keep one current orchestrator for ordering and integration. The user can replace that coordinator at any time. Record the handoff and have the successor acknowledge the current work before dispatching more.
+- Reuse a dedicated coding chat for each key area across jobs. Keep durable area knowledge in the repository and link to it from the issue. Start a new area chat only when an approved task needs it. Keep the Windows integration and Mac acceptance roles distinct.
+- Before editing, compare affected paths, data contracts and consumers against active assignments on **all** computers. Chat history and local locks may be machine-specific. If scopes overlap, pause the overlapping edit. Both owners must confirm boundaries, order, checks and one writer in the issue. Others can review or test. Both confirm a transfer and the exact revision before the next writer edits.
+- Record the area, writer role, branch or PR, revision, affected consumers, checks and results, remaining gates, blocker and next action in the issue. Link it from BoardMark. Keep private chat identifiers, machine details and credentials out of public records.
+
+## Build small offline modules around a unified local database
+
+- Treat each feature as a small independently testable app. Within a workspace, each fact has one owning module and one canonical saved value. Reference permanent IDs. Read permitted fields through stable queries or repositories. Route changes through the owner's validated commands. Never reach into another screen, bypass permissions or write directly to another module's tables.
+- For example, Jobs owns a Job's current name. A notebook would save the Job ID and resolve the name when read. After a rename, local views refresh from storage. Other devices see the new name once an authorized sync applies it. Keep immutable history, signed operations and receipts intact.
+- Save locally before reporting success. Where sync applies, persist pending changes atomically with the edit. Survive offline restart, interruption and duplicate delivery. Keep device-to-device sync separate from any future cloud sync. Local work must function with both off.
+- Reuse the established sync protocol for supported changes. For new synced data, define its version, permissions, conflict rules and replay behavior at the module boundary. Prove delivery after disconnect and restart, refusal of unauthorized changes and safe replay before enabling it. Revisit the shared engine only for a demonstrated defect or a requirement its contract cannot meet.
+- Design for devices editing independently for long periods. Retain each edit's stable operation ID, authorized author and origin, timestamp and the version or dependencies it observed. Use that history to distinguish a later change from concurrent edits. Clock time or arrival order alone must never silently settle a conflict.
+- Merge compatible edits only under explicit domain rules. Preserve competing versions, flag unresolved conflicts for authorized review and record a resolution as a new attributed change referencing both sides. Test clock skew, gaps, reordered delivery and replay. Given the same eligible changes, peers should agree on the result or on the same unresolved conflict.
+- For a shared parts list, identify lines by permanent ID. Keep independent additions exactly once. If two devices start from 5 and independently set the same quantity to 8 and 12, keep both choices for review. Never sum absolute values. Distinguish explicit increments from replacements and handle a concurrent removal and edit without silently losing either intent.
+- Design for intermittent contact from two to 50+ devices. Treat scale and future transports such as Bluetooth as separate targets requiring approval and evidence. These instructions do not enable new transports, relay or mesh or expand Goal 3.
+- Conserve battery. Prefer a local change notification or a read on demand. Batch eligible changes at approved sync opportunities, bound retries with backoff and release idle resources. Avoid polling, always-on connections and wake locks by default. Justify exceptions and measure idle activity and battery impact on the affected devices before claiming a power improvement.
+- Preserve stable data behavior. A contract change needs a concrete reason, affected consumers, compatibility and migration checks, and a rollback plan that preserves current security floors.
+
+## Choose tests by impact
+
+- Map changes to the owning area and affected consumers. Areas include storage (`app/lib/data`) and the modules under `app/lib/features` such as Jobs, line commands, drafts, catalog, warehouse, company, installation, PIN, nearby sync, backup, reset, maintenance and shell. Include platform runners and build tooling when touched.
+- Test each change locally in isolation, then test affected boundaries. For a notebook, use a temporary database and a fixture Job ID. Save, reopen offline and check the name after a rename without starting sync. Exercise each affected transport when shared data, behavior or its delivery changes. Expand coverage for uncertain dependencies, common infrastructure or explicit acceptance gates. Preserve required integration and real-device checks.
+
+### Reproduce the public Flutter checks
+
+[Flutter CI](.github/workflows/flutter.yml) runs **Flutter analysis** and **Portable tests** in parallel on standard GitHub-hosted Ubuntu runners. Keep public PR code away from private runners, secrets and signing tools. Each newer run supersedes older runs for the same PR.
+
+Use the workflow's pinned Flutter SDK. From the repository root, run the example below or replace the test paths with the complete selection printed in the job log.
+
+```sh
+cd app
+flutter --version
+flutter pub get --enforce-lockfile
+flutter analyze --no-pub
+flutter test --no-pub test/features/catalog/catalog_tree_test.dart test/features/jobs/catalog_promotion_test.dart
+git diff --exit-code -- pubspec.lock
+```
+
+The selector narrows changes in Catalog, Jobs, Maintenance and Warehouse to smoke tests, the affected modules and their Dart consumers. Shared, removed or uncertain inputs use the full portable set. This gate excludes tool harnesses and Nearby Wi-Fi binding and includes only the listed offline Company tests. Review the exclusions when adding features. Track Linux gaps in #184 and keep separate native and physical acceptance under #33 and #67.
+
 ## Continuous PR ownership alongside every goal
 
 - A new goal advances alongside ownership of all pending PRs. Do not require a separate PR-cleanup goal or pause authorized goal work until every older PR is closed. This standing rule supersedes any blanket backlog-first pause.

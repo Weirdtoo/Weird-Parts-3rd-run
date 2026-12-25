@@ -1,0 +1,155 @@
+name: Flutter
+
+'on': pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+  FLUTTER_SHA256: 25ed8c3c29d51a7353f2a944310b478af8214920639524b19c50a19e6c044c5a
+
+defaults:
+  run:
+    working-directory: app
+
+jobs:
+  flutter:
+    if: github.event.repository.private == false
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [Flutter analysis, Portable tests]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Cache Flutter archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/flutter.tar.xz
+          key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ env.FLUTTER_VERSION }}
+
+      - name: Verify and install Flutter
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          if [[ ! -f flutter.tar.xz ]]; then
+            curl -fsSL --retry 3 -o flutter.tar.xz \
+              "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
+          fi
+          echo "$FLUTTER_SHA256  flutter.tar.xz" | sha256sum --check
+          tar -xf flutter.tar.xz
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Cache pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('app/pubspec.lock') }}
+
+      - name: Restore locked dependencies
+        run: |
+          flutter --version
+          git ls-files --error-unmatch pubspec.lock
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock
+
+      - if: matrix.check == 'Flutter analysis'
+        run: flutter analyze --no-pub
+
+      - name: Run smoke, affected modules and their consumers
+        if: matrix.check == 'Portable tests'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: python
+        run: |
+          import os, re, shlex, subprocess
+          from pathlib import Path
+
+          # Linux triage stays in #184. Keep native harnesses and Wi-Fi binding
+          # separate. Company coverage here is limited to offline domain checks.
+          company = set("""
+              company_bootstrap_preflight company_job_action company_job_details_inventory
+              company_job_details_security company_job_lifecycle_inventory
+              company_job_lifecycle_migration company_job_name company_job_read
+              company_user_collection company_user_schema company_user_state_codec join_proof_verifier
+          """.split())
+          tests = set(Path("test").rglob("*_test.dart"))
+          suite = {p for p in tests if p.parts[1] != "tool"
+                   and p != Path("test/features/nearby/nearby_wifi_test.dart")
+                   and (p.parts[1:3] != ("features", "company") or p.name.removesuffix("_test.dart") in company)}
+          smoke = {Path("test/core/pin_hasher_test.dart"), Path("test/data/order_splits_test.dart")}
+          if not smoke <= suite or not suite - smoke:
+              raise SystemExit("Missing smoke tests or empty portable suite")
+          print("Outside this gate: tool harnesses, Nearby Wi-Fi binding, Company scenarios beyond the offline list (#184, #33, #67).")
+          print("Excluded files:", shlex.join(sorted(map(str, tests - suite))))
+
+          # Compare the tested PR merge tree to its first parent, including both sides of moves.
+          diff = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z",
+                                 os.environ["BASE_SHA"], "HEAD", "--"], cwd="..", capture_output=True)
+          paths = set(os.fsdecode(diff.stdout).split("\0")) - {""}
+          areas = set()
+          for path in sorted(paths):
+              match = re.fullmatch(r"app/(?:lib|test)/features/(catalog|jobs|maintenance|warehouse)/\w+\.dart", path)
+              if not match or not Path("..", path).is_file():
+                  print(f"Shared, removed or unclassified path: {path!r}")
+                  areas.clear()
+                  break
+              areas.add(match[1])
+
+          selected = suite
+          if diff.returncode or not areas:
+              print("Full portable regression: shared or uncertain impact, or no usable diff.")
+          else:
+              print("Smoke plus changed modules and transitive consumers:", sorted(areas))
+              affected = {p for area in areas for p in Path("lib/features", area).rglob("*.dart")}
+              consumers = {}
+              uncertain = set()
+              for root in ("lib", "test"):
+                  for file in Path(root).rglob("*.dart"):
+                      if file.parts[:2] == ("test", "tool"):
+                          continue
+                      source = file.read_text(encoding="utf-8")
+                      directives = re.findall(r"""^\s*(?:import\b|export\b|part\s+(?=['"]))[^;]*;""", source, re.M)
+                      for directive in directives:
+                          simple = re.fullmatch(r"""\s*\w+\s+['"]([^'"]+)['"][^'"]*;""", directive)
+                          if not simple:
+                              uncertain.add(file)
+                              continue
+                          uri = simple[1]
+                          if uri.startswith("package:wired_parts/"):
+                              target = Path("lib", uri.removeprefix("package:wired_parts/"))
+                          elif ":" not in uri:
+                              target = Path(os.path.normpath(file.parent / uri))
+                          else:
+                              continue
+                          if not target.is_file():
+                              uncertain.add(file)
+                          consumers.setdefault(target, set()).add(file)
+              pending = list(affected)
+              while pending:
+                  for user in consumers.pop(pending.pop(), ()):
+                      affected.add(user)
+                      pending.append(user)
+              local = {p for p in suite if p.parent.name in areas}
+              if not uncertain and areas == {p.parent.name for p in local}:
+                  selected = smoke | local | (suite & affected)
+              else:
+                  print("Full portable regression: incomplete module coverage or unresolved imports.", sorted(uncertain))
+
+          command = ["flutter", "test", "--no-pub", *sorted(map(str, selected))]
+          print(shlex.join(command), flush=True)
+          subprocess.run(command, check=True)
+
+      - name: Check lockfile after validation
+        run: git diff --exit-code -- pubspec.lock
