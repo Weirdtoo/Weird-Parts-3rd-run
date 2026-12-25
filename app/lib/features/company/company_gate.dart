@@ -27,6 +27,7 @@ class CompanyBootstrapGate extends StatefulWidget {
     this.pickRecoveryPath,
     this.pickSourcePath,
     this.createJoinController,
+    this.onDesktopReady,
     super.key,
   });
 
@@ -37,6 +38,7 @@ class CompanyBootstrapGate extends StatefulWidget {
   final Future<String?> Function()? pickRecoveryPath;
   final Future<String?> Function()? pickSourcePath;
   final NearbyController Function(String encounterAlias)? createJoinController;
+  final ValueChanged<DesktopClientPort>? onDesktopReady;
 
   @override
   State<CompanyBootstrapGate> createState() => _CompanyBootstrapGateState();
@@ -45,8 +47,15 @@ class CompanyBootstrapGate extends StatefulWidget {
 class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     with WidgetsBindingObserver {
   late final CompanyEnrollment _enrollment;
+  DesktopJobAccess? _desktop;
+  DesktopSignIn? _displayedRequest;
+  List<DesktopGrantInfo>? _grants;
+  String? _desktopMessage;
   final _name = TextEditingController();
   final _pin = TextEditingController();
+  // A desktop request can expire during input. It must never clear a PIN
+  // used by company creation or authority recovery.
+  final _signInPin = TextEditingController();
   final _passphrase = TextEditingController();
   final _passphraseConfirmation = TextEditingController();
   final _sourcePassphrase = TextEditingController();
@@ -140,17 +149,45 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       db: widget.db,
     );
     WidgetsBinding.instance.addObserver(this);
+    if (widget.onDesktopReady case final ready?) {
+      final desktop = DesktopJobAccess(
+        _enrollment,
+        canConfirm: () =>
+            mounted && _foreground && ModalRoute.of(context)?.isCurrent == true,
+      );
+      _desktop = desktop;
+      ready(desktop.port);
+      _displayedRequest = desktop.pending;
+      desktop.addListener(_refreshDesktop);
+    }
     _load();
+  }
+
+  void _refreshDesktop() {
+    if (!mounted) return;
+    final request = _desktop?.pending;
+    if (_status == CompanyBootstrapStatus.active &&
+        _session == null &&
+        _displayedRequest != null &&
+        !identical(request, _displayedRequest)) {
+      _signInPin.clear();
+    }
+    setState(() {
+      _desktopMessage = null;
+      _displayedRequest = request;
+    });
   }
 
   @override
   void dispose() {
     _loginIntentEpoch++;
     WidgetsBinding.instance.removeObserver(this);
+    _desktop?.dispose();
     _expiryTimer?.cancel();
     _enrollment.signOut();
     _name.dispose();
     _pin.dispose();
+    _signInPin.dispose();
     _passphrase.dispose();
     _passphraseConfirmation.dispose();
     _sourcePassphrase.dispose();
@@ -163,6 +200,10 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
+    final request = _desktop?.pending;
+    if (!_foreground && _busy && request != null) {
+      _desktop!.decline(request);
+    }
     if (state == AppLifecycleState.detached ||
         (!_foreground && _session == null && _busy)) {
       unawaited(_lock());
@@ -175,6 +216,8 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     if (mounted) {
       setState(() {
         _session = null;
+        _grants = null;
+        _desktopMessage = null;
         _jobsInitialLoadFinished = false;
       });
     }
@@ -555,9 +598,11 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     }
   }
 
-  Future<void> _signIn() async {
+  Future<void> _signIn({DesktopSignIn? connect}) async {
     if (_busy) return;
     final loginIntent = _loginIntentEpoch;
+    final submittedPin = _signInPin.text;
+    final submittedUser = _selectedUser;
     var ownerSelected =
         _selectedUser == null ||
         _users.isEmpty ||
@@ -568,13 +613,33 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     });
     try {
       final users = await _enrollment.listCompanyUsers();
-      final selected = _selectedUser ?? users.first.userId;
+      if (!mounted ||
+          !_foreground ||
+          loginIntent != _loginIntentEpoch ||
+          (connect != null && !identical(connect, _desktop?.pending))) {
+        return;
+      }
+      final selected = submittedUser ?? users.first.userId;
       ownerSelected = selected == users.first.userId;
-      final session = await _enrollment.signInUser(selected, _pin.text);
-      _pin.clear();
+      final session = await _enrollment.signInUser(
+        selected,
+        submittedPin,
+        connect: connect,
+      );
+      if (mounted) _signInPin.clear();
+      final connected =
+          connect != null &&
+          mounted &&
+          _foreground &&
+          loginIntent == _loginIntentEpoch &&
+          await _desktop!.completeSignIn(connect, session);
       if (mounted && _foreground && loginIntent == _loginIntentEpoch) {
         setState(() {
           _session = session;
+          _grants = null;
+          _desktopMessage = connect != null && !connected
+              ? 'Signed in locally. Desktop access was not granted.'
+              : null;
           _jobsInitialLoadFinished = false;
         });
         _scheduleExpiry(session);
@@ -592,6 +657,121 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _manageDesktop(
+    OwnerSession owner, [
+    Future<void> Function()? update,
+  ]) async {
+    if (_busy || !_foreground || !identical(_session, owner)) return;
+    setState(() {
+      _busy = true;
+      _desktopMessage = null;
+    });
+    try {
+      await update?.call();
+      final grants = await _desktop!.grants(owner);
+      if (mounted && identical(owner, _session) && owner.isValid) {
+        setState(() {
+          _grants = grants;
+        });
+      }
+    } catch (_) {
+      if (mounted && identical(owner, _session)) {
+        setState(() {
+          _grants = null;
+          _desktopMessage = 'Desktop access could not be verified. Review saved permissions before retrying.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _desktopPrompt(DesktopSignIn request, CompanySession? session) {
+    // Replacing the client must dispose any gesture that began on its predecessor.
+    return Card(
+      key: ObjectKey(request),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Desktop access request',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const Text('Client fingerprint (SHA-256)'),
+            SelectableText(request.principal),
+            const Text('Create Job only. Your PIN stays in Wired Parts.'),
+            if (session == null)
+              const Text(
+                'To add permission, sign in as the company administrator. To use a saved permission, choose Sign in and connect.',
+              )
+            else ...[
+              if (session is OwnerSession &&
+                  session.identity.isAuthorityOwner &&
+                  _userDirectoryValid)
+                for (final user in _users.where((user) => user.available))
+                  OutlinedButton(
+                    key: Key('desktop-allow-${user.userId}'),
+                    onPressed: _busy
+                        ? null
+                        : () => _manageDesktop(
+                            session,
+                            () => _desktop!.approve(
+                              request,
+                              session,
+                              user.userId,
+                            ),
+                          ),
+                    child: Text('Allow Create Job for ${_signInLabel(user)}'),
+                  ),
+              TextButton(
+                onPressed: _busy ? null : _lock,
+                child: const Text('Choose account and sign in again'),
+              ),
+            ],
+            TextButton(
+              key: const Key('desktop-decline'),
+              onPressed: _busy ? null : () => _desktop!.decline(request),
+              child: const Text('Decline connection'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _desktopGrants(OwnerSession owner) {
+    final desktop = _desktop!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        OutlinedButton(
+          key: const Key('desktop-grants'),
+          onPressed: _busy ? null : () => _manageDesktop(owner),
+          child: const Text('Review desktop permissions'),
+        ),
+        if (_grants?.isEmpty == true)
+          const Text('No desktop permissions saved.'),
+        for (final grant in _grants ?? const <DesktopGrantInfo>[]) ...[
+          Text(
+            'Create Job · ${_users.where((u) => u.userId == grant.userId).firstOrNull?.name ?? grant.userId}',
+          ),
+          Text(grant.userId),
+          SelectableText(grant.principal),
+          TextButton(
+            key: ObjectKey(grant),
+            onPressed: _busy
+                ? null
+                : () =>
+                      _manageDesktop(owner, () => desktop.revoke(grant, owner)),
+            child: const Text('Revoke Create Job access'),
+          ),
+        ],
+      ],
+    );
   }
 
   Future<void> _recover() async {
@@ -873,8 +1053,10 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       );
     }
     final session = _session;
+    final connect = _desktop?.pending;
     if (session == null || !session.isValid) {
       return _frame('Company locked', [
+        if (connect != null) _desktopPrompt(connect, null),
         const Text('Select a company user and enter their PIN.'),
         DropdownButtonFormField<String>(
           key: const Key('company-user-selector'),
@@ -895,12 +1077,12 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
               ? null
               : (value) => setState(() {
                   _selectedUser = value;
-                  _pin.clear();
+                  _signInPin.clear();
                 }),
         ),
         TextField(
           key: const Key('company-signin-pin'),
-          controller: _pin,
+          controller: _signInPin,
           obscureText: true,
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(labelText: 'Company PIN'),
@@ -910,6 +1092,15 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
           onPressed: _busy ? null : _signIn,
           child: const Text('Sign in'),
         ),
+        if (connect != null)
+          KeyedSubtree(
+            key: ValueKey(connect),
+            child: OutlinedButton(
+              key: const Key('desktop-signin'),
+              onPressed: _busy ? null : () => _signIn(connect: connect),
+              child: const Text('Sign in and connect'),
+            ),
+          ),
       ]);
     }
     final identity = session.identity;
@@ -917,6 +1108,16 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
     final saved = session.authorityNotice.savedAt?.toLocal();
     final labels = MaterialLocalizations.of(context);
     return _frame(identity.name, [
+      if (connect != null) _desktopPrompt(connect, session),
+      if (_desktop?.connectedPrincipal case final principal?) ...[
+        const Text('Desktop connected · Create Job only'),
+        SelectableText(principal),
+      ],
+      if (_desktopMessage case final message?) Text(message),
+      if (_desktop != null &&
+          session is OwnerSession &&
+          identity.isAuthorityOwner)
+        _desktopGrants(session),
       Column(
         key: const Key('company-offline-authority'),
         crossAxisAlignment: CrossAxisAlignment.start,

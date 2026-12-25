@@ -70,6 +70,7 @@ class WiredPartsApp extends StatefulWidget {
     this.pickCompanyRecoveryPath,
     this.pickCompanySourcePath,
     this.createCompanyJoinController,
+    this.onDesktopReady,
     super.key,
   });
 
@@ -85,6 +86,7 @@ class WiredPartsApp extends StatefulWidget {
   final Future<void> Function()? beforeRestore;
   final InstallationSecurity? installation;
   final bool enableCompanyBootstrap;
+  final ValueChanged<DesktopClientPort>? onDesktopReady;
   final Future<String?> Function()? pickCompanyRecoveryPath;
   final Future<String?> Function()? pickCompanySourcePath;
   final NearbyController Function(String encounterAlias)?
@@ -500,6 +502,7 @@ class _WiredPartsAppState extends State<WiredPartsApp>
                 photosDirectory: widget.reset.photosDir,
                 pickRecoveryPath: widget.pickCompanyRecoveryPath,
                 pickSourcePath: widget.pickCompanySourcePath,
+                onDesktopReady: widget.onDesktopReady,
                 createJoinController: widget.createCompanyJoinController,
               )
             : HomeShell(key: ValueKey(_generation)),
