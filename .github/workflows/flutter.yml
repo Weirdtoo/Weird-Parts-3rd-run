@@ -112,9 +112,8 @@ jobs:
               print("Full portable regression: shared or uncertain impact, or no usable diff.")
           else:
               print("Smoke plus changed modules and transitive consumers:", sorted(areas))
-              affected = {p for area in areas for p in Path("lib/features", area).rglob("*.dart")}
-              # A shared test helper may have no import of its own area in lib/.
-              affected.update(Path(path).relative_to("app") for path in paths)
+              # Follow the exact changed sources and test helpers. Keep all local tests below.
+              affected = {Path(path).relative_to("app") for path in paths}
               consumers = {}
               uncertain = set()
               for root in ("lib", "test"):
