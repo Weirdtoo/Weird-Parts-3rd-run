@@ -19,6 +19,14 @@ These project instructions supplement the user's universal operating doctrine. F
 - Each chat reports directly back to the current orchestrator at a handoff, block or completion. If unreachable, leave a pending callback in live notes. The orchestrator acknowledges it and records whether to continue, return a fix to its owner, transfer or stop. Keep every open PR owned regardless of queue size.
 - A coding assignment closes only after review, passing checks, protected merge into the intended branch and verification of the actual merged result. Until then record **merged, verification pending** if applicable. Route a failed post-merge check back to the owner. A closed duplicate requires evidence of where its changes survived.
 
+## Hand off changes between computers
+
+1. The orchestrator assigns one writer and names the verifier and acceptance check. Use the authorized GitHub repository and task branch in either direction, including work done on the Mac or Slow Box. A shared account does not make a public branch private. If the work needs a private destination and none is approved, keep it local and report the block.
+2. The writer commits only the agreed changes, pushes the task branch normally and verifies its remote tip. Send the verifier and orchestrator the repository, branch, full commit SHA, issue or PR, and exact check to run.
+3. The verifier fetches that branch into a clean, isolated checkout. Confirm the repository, fetched tip and checked-out `HEAD` match the handoff before testing. Preserve unrelated work. If the branch moved or the checkout differs, report the mismatch and agree on the revision before proceeding.
+4. Report directly to the orchestrator with the tested SHA, platform, checks, results, omissions and next action. Keep raw logs local by default. GitHub needs only a sanitized result. Share a redacted excerpt privately if needed. A test-only chat returns findings to the writer.
+5. If another computer takes over an edit, confirm the writer transfer first. The new writer pushes the correction to the agreed branch and returns its new SHA. Integration fetches and verifies it the same way, repeats affected checks and obtains review of the final revision. The orchestrator records the outcome and next owner in live notes.
+
 ## Build small offline modules around a unified local database
 
 - Treat each feature as a small independently testable app. Within a workspace, each fact has one owning module and one canonical saved value. Reference permanent IDs. Read permitted fields through stable queries or repositories. Route changes through the owner's validated commands. Never reach into another screen, bypass permissions or write directly to another module's tables.
