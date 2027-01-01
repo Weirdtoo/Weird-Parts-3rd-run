@@ -79,6 +79,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
   bool _foreground = true;
   int _loginIntentEpoch = 0;
   int _jobsViewEpoch = 0;
+  int _userPolicyRevision = 0;
   bool _jobsInitialLoadFinished = false;
 
   List<CompanyUserChoice> get _additionalUsers => _users.skip(1).toList();
@@ -487,6 +488,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       );
       _userDisableRequest = null;
       _userDisableTarget = null;
+      _notifyJobsOfPolicyChange(owner);
       await _load();
     } on CompanyBootstrapRefusal catch (error) {
       if (mounted) setState(() => _error = error.message);
@@ -536,6 +538,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       _userResetExpected = null;
       _userResetPin = null;
       _userResetTarget = null;
+      _notifyJobsOfPolicyChange(owner);
       await _load();
       if (!receipt.isCurrent && mounted) {
         setState(
@@ -552,6 +555,12 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       }
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _notifyJobsOfPolicyChange(OwnerSession owner) {
+    if (mounted && identical(owner, _session) && owner.isValid) {
+      setState(() => _userPolicyRevision++);
     }
   }
 
@@ -968,6 +977,7 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
       const SizedBox(height: 16),
       CompanyJobsPanel(
         key: ValueKey('${session.sessionId}:$_jobsViewEpoch'),
+        userPolicyRevision: _userPolicyRevision,
         commands: CompanyJobCommands(enrollment: _enrollment),
         owner: session,
         onInitialLoadFinished: () {

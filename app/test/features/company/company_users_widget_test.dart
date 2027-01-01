@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' show SemanticsRole;
 
+import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wired_parts/data/app_database.dart';
 import 'package:wired_parts/features/company/company_gate.dart';
 import 'package:wired_parts/features/company/company_bootstrap.dart';
 import 'package:wired_parts/features/company/company_jobs_panel.dart';
@@ -13,7 +17,8 @@ import 'package:wired_parts/features/nearby/nearby_controller.dart';
 import 'package:wired_parts/features/job_line_commands/job_line_commands.dart';
 import 'package:uuid/uuid.dart';
 
-import 'company_join_test.dart' show JoinFixture, JoinTestDiscovery;
+import 'company_join_test.dart'
+    show JoinActivationStore, JoinFixture, JoinTestDiscovery;
 
 class _OfflineJoinController extends NearbyController {
   _OfflineJoinController(String alias)
@@ -85,7 +90,263 @@ Future<void> _manageUser(
   await _wait(tester, find.byKey(const Key('company-reset-user')));
 }
 
+final class _RefreshCommands extends CompanyJobCommands {
+  _RefreshCommands({
+    required super.enrollment,
+    required super.beforeReadReturn,
+  });
+
+  bool failRefresh = false;
+  bool interrupted = false;
+  bool resumed = false;
+
+  @override
+  Future<void> requireJobRead(
+    CompanySession session,
+    CompanyJobRead read,
+  ) async {
+    await super.requireJobRead(session, read);
+    if (failRefresh) {
+      failRefresh = false;
+      interrupted = true;
+      throw const JobLineRefusal('Status unavailable');
+    }
+    if (interrupted) resumed = true;
+  }
+}
+
 void main() {
+  testWidgets(
+    'an older Jobs read cannot reopen the panel after a failed policy refresh',
+    (tester) async {
+      final f = (await tester.runAsync(JoinFixture.create))!;
+      final release = Completer<void>();
+      var waiting = false;
+      var finished = false;
+      final commands = _RefreshCommands(
+        enrollment: f.aEnrollment,
+        beforeReadReturn: () async {
+          waiting = true;
+          await release.future;
+        },
+      );
+      Widget screen(int revision) => MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: CompanyJobsPanel(
+              commands: commands,
+              owner: f.owner,
+              userPolicyRevision: revision,
+              onInitialLoadFinished: () => finished = true,
+            ),
+          ),
+        ),
+      );
+      Future<void> waitForRead(bool Function() done) async {
+        for (var i = 0; i < 400 && !done(); i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        expect(done(), isTrue);
+      }
+
+      final error = find.byKey(const Key('company-job-error'));
+      try {
+        await tester.pumpWidget(screen(0));
+        await waitForRead(() => waiting);
+        commands.failRefresh = true;
+        await tester.pumpWidget(screen(1));
+        await _wait(tester, error);
+        expect(commands.interrupted, isTrue);
+        expect(find.text('Status unavailable'), findsOneWidget);
+        expect(finished, isFalse);
+      } finally {
+        release.complete();
+      }
+      await waitForRead(() => finished);
+      await tester.pump();
+      expect(commands.resumed, isTrue);
+      expect(find.text('Status unavailable'), findsOneWidget);
+      expect(find.text('Original owner Job'), findsNothing);
+      expect(find.byKey(const Key('company-job-name')), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'scrolling to user administration keeps loaded Jobs and an unfocused draft',
+    (tester) async {
+      final root = Directory.systemTemp.createTempSync('jobs-scroll-');
+      final db = AppDatabase.forTesting(
+        NativeDatabase(File('${root.path}/shop.sqlite')),
+      );
+      addTearDown(() async {
+        await db.close();
+        root.deleteSync(recursive: true);
+      });
+      final store = JoinActivationStore();
+      final installation = InstallationSecurity(
+        store: store,
+        namespace: 'synthetic.jobs-scroll',
+      );
+      final random = Random.secure();
+      String newPin() => random.nextInt(10000).toString().padLeft(4, '0');
+      final ownerPin = newPin();
+      final authorPin = newPin();
+      final authoredJob = const Uuid().v4();
+      await tester.runAsync(() async {
+        await installation.start(db);
+        final enrollment = CompanyEnrollment(
+          db: db,
+          installation: installation,
+        );
+        final identity = await enrollment.create(
+          companyName: 'Site group',
+          policy: CompanyContinuityPolicy.localContinuity,
+          pin: ownerPin,
+          recoveryPassphrase: const Uuid().v4(),
+          recoveryFile: File('${root.path}/authority.wpca'),
+        );
+        final owner = await enrollment.signIn(ownerPin);
+        final user = await enrollment.createRestrictedUser(
+          owner: owner,
+          requestId: const Uuid().v4(),
+          name: 'Casey',
+          pin: authorPin,
+        );
+        final jobs = CompanyJobCommands(enrollment: enrollment);
+        final author = await enrollment.signInUser(user.userId, authorPin);
+        for (var i = 1; i <= 7; i++) {
+          await jobs.createJob(
+            CreateJob(
+              companyId: identity.companyId,
+              shopId: identity.shopId,
+              jobId: i == 1 ? authoredJob : const Uuid().v4(),
+              requestId: const Uuid().v4(),
+              name: 'Site $i',
+            ),
+            ownerSession: author,
+          );
+        }
+        await enrollment.signOut();
+      });
+      await tester.binding.setSurfaceSize(const Size(510, 360));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CompanyBootstrapGate(db: db, installation: installation),
+        ),
+      );
+      final list = find.byType(Scrollable).first;
+      final panel = find.byType(CompanyJobsPanel);
+      final field = find.byKey(const Key('company-job-name'));
+      final signOut = find.byKey(const Key('company-signout'));
+      final disable = find.byKey(const Key('company-disable-user'));
+      Future<void> openJobs() async {
+        final signIn = find.byKey(const Key('company-signin'));
+        await _wait(tester, signIn);
+        await tester.enterText(
+          find.byKey(const Key('company-signin-pin')),
+          ownerPin,
+        );
+        await tester.ensureVisible(signIn);
+        await tester.pump();
+        await tester.runAsync(() => tester.tap(signIn));
+        await _wait(tester, find.byKey(const Key('company-offline-authority')));
+        await tester.scrollUntilVisible(panel, 160, scrollable: list);
+        await _wait(tester, find.text('Site 1'));
+      }
+
+      await openJobs();
+      final host = tester.state(panel);
+      final controller = tester.widget<TextField>(field).controller!;
+      Finder tiles() => find.descendant(
+        of: find.byKey(const Key('company-jobs-list')),
+        matching: find.byType(ListTile),
+      );
+      expect(tiles(), findsNWidgets(7));
+      Future<void> draft(String name) async {
+        await tester.ensureVisible(field);
+        await tester.pump();
+        await tester.enterText(field, name);
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pumpAndSettle();
+        expect(tester.testTextInput.isVisible, isFalse);
+      }
+
+      await draft('Site eight');
+      await _manageUser(tester, 'Casey');
+      await tester.scrollUntilVisible(signOut, 180, scrollable: list);
+      await tester.pumpAndSettle();
+      expect(signOut.hitTestable(), findsOneWidget);
+      expect(
+        host.mounted,
+        isTrue,
+        reason: 'Scrolling discarded the Jobs panel',
+      );
+
+      var reads = 0;
+      store.onRead = (_) => reads++;
+      await tester.scrollUntilVisible(disable, -150, scrollable: list);
+      await tester.pumpAndSettle();
+      expect(disable.hitTestable(), findsOneWidget);
+      final button = tester.getRect(disable);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.getRect(disable), button);
+      await tester.scrollUntilVisible(field, -180, scrollable: list);
+      await tester.pumpAndSettle();
+      expect(find.text('Loading company Jobs...'), findsNothing);
+      expect(tester.state(panel), same(host));
+      expect(tester.widget<TextField>(field).controller, same(controller));
+      expect(controller.text, 'Site eight');
+      expect(tiles(), findsNWidgets(7));
+      expect(reads, 0, reason: 'Scrolling alone must not reload Jobs');
+      store.onRead = null;
+
+      final held = find.byKey(Key('company-job-held-$authoredJob'));
+      expect(held, findsNothing);
+      await tester.scrollUntilVisible(disable, 180, scrollable: list);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(disable));
+      await _wait(
+        tester,
+        find.textContaining('Additional user disabled here.'),
+      );
+      await tester.scrollUntilVisible(field, -180, scrollable: list);
+      await _wait(tester, held);
+      expect(tester.widget<Text>(held).data, contains('Disabled-user work'));
+      expect(tester.widget<TextField>(field).controller, same(controller));
+      expect(controller.text, 'Site eight');
+
+      final save = find.byKey(const Key('company-create-job'));
+      final saved = find.descendant(
+        of: tiles(),
+        matching: find.text('Site eight'),
+      );
+      await tester.ensureVisible(save);
+      await tester.pump();
+      await tester.runAsync(() => tester.tap(save));
+      await _wait(tester, saved);
+      expect(tiles(), findsNWidgets(8));
+      expect(controller.text, isEmpty);
+
+      await draft('Discard on sign-out');
+      await tester.scrollUntilVisible(signOut, 180, scrollable: list);
+      await tester.pumpAndSettle();
+      expect(host.mounted, isTrue);
+      await tester.runAsync(() => tester.tap(signOut));
+      await _wait(tester, find.text('Company locked'));
+      expect(host.mounted, isFalse);
+      await openJobs();
+      await _wait(tester, saved);
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(tiles(), findsNWidgets(8));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'offline notice keeps Jobs and peer controls reachable at larger text',
     (tester) async {

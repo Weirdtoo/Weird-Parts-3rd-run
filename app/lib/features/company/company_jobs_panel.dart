@@ -12,21 +12,31 @@ class CompanyJobsPanel extends StatefulWidget {
   const CompanyJobsPanel({
     required this.commands,
     required this.owner,
+    this.userPolicyRevision = 0,
     this.onInitialLoadFinished,
     super.key,
   });
   final CompanyJobCommands commands;
   final CompanySession owner;
+  final int userPolicyRevision;
   final VoidCallback? onInitialLoadFinished;
 
   @override
   State<CompanyJobsPanel> createState() => _JobsPanelHostState();
 }
 
-class _JobsPanelHostState extends State<CompanyJobsPanel> {
+class _JobsPanelHostState extends State<CompanyJobsPanel>
+    with AutomaticKeepAliveClientMixin<CompanyJobsPanel> {
+  // The gate's lazy list scrolls past Jobs to reach user administration.
+  // Keep drafts and loaded rows until the session or refresh key changes.
   @override
-  Widget build(BuildContext context) =>
-      _SessionJobsPanel(widget, key: ObjectKey(widget.owner));
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return _SessionJobsPanel(widget, key: ObjectKey(widget.owner));
+  }
 }
 
 // Discard all editing state and cached history even if the caller reuses the
@@ -42,6 +52,8 @@ class _SessionJobsPanel extends StatefulWidget {
   State<_SessionJobsPanel> createState() => _CompanyJobsPanelState();
 }
 
+typedef _JobHolds = ({Set<String> held, Set<String> disabled, String? message});
+
 class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   final _name = TextEditingController();
   List<CompanyJobView> _jobs = const [];
@@ -54,9 +66,11 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   bool _renameAvailable = false;
   bool _detailsAvailable = false;
   Map<String, int> _confirmedPeers = const {};
-  Set<String> _heldUserJobs = const {};
-  Set<String> _heldDisabledJobs = const {};
-  String? _userPolicyMessage;
+  _JobHolds _holds = const (
+    held: <String>{},
+    disabled: <String>{},
+    message: null,
+  );
   CreateJob? _pending;
   String? _error;
   bool _loading = true;
@@ -64,11 +78,21 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   bool _available = false;
   bool _createAvailable = false;
   bool _initialLoadNotified = false;
+  int _holdRead = 0;
+  int _lastFailedRead = 0;
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(_SessionJobsPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.panel.userPolicyRevision != oldWidget.panel.userPolicyRevision) {
+      _load(holdsOnly: true);
+    }
   }
 
   @override
@@ -78,23 +102,37 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
     super.dispose();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool holdsOnly = false}) async {
     final session = widget.owner;
+    final read = ++_holdRead;
+    // A failed refresh locks the panel even if an earlier list is still loading.
+    bool canPublish() =>
+        mounted &&
+        identical(widget.owner, session) &&
+        session.isValid &&
+        read > _lastFailedRead;
+
     try {
       final actions = await widget.commands.enrollment.jobActions(session);
+      if (!canPublish()) return;
       if (!actions.contains(CompanyJobAction.readHistory)) {
         final summaries = await widget.commands.listJobSummaries(
           session: session,
         );
-        if (!mounted || !identical(widget.owner, session) || !session.isValid) {
-          return;
-        }
+        if (!canPublish()) return;
         setState(() {
           _summaries = summaries;
           _available = true;
           _createAvailable = actions.contains(CompanyJobAction.create);
           _loading = false;
         });
+        return;
+      }
+      if (holdsOnly) {
+        final holds = await _readHolds(widget.commands, session);
+        if (canPublish() && read == _holdRead) {
+          setState(() => _holds = holds);
+        }
         return;
       }
       final jobs = await widget.commands.listJobViews(
@@ -113,56 +151,8 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
               widget.owner as OwnerSession,
             )
           : <String, int>{};
-      final lifecycles = <String, CompanyUserLifecycleStatus>{};
-      String? policyMessage;
-      try {
-        for (final user
-            in (await widget.commands.enrollment.listCompanyUsers()).skip(1)) {
-          if (user.userId.isEmpty) {
-            throw const CompanyBootstrapRefusal('User policy unavailable');
-          }
-          final lifecycle = await widget.commands.enrollment
-              .userLifecycleStatus(userId: user.userId);
-          if (lifecycle != null) lifecycles[user.userId] = lifecycle;
-        }
-      } on CompanyBootstrapRefusal {
-        policyMessage = 'Additional-user policy is unavailable. Owner Jobs remain readable; local owner work can continue. That user\'s work remains pending.';
-      }
-      final held = <String>{};
-      final heldDisabledJobs = <String>{};
-      if (lifecycles.values.any(
-            (state) => state.disabled || state.credentialVersion > 1,
-          ) &&
-          widget.owner is OwnerSession) {
-        final creationConfirmed =
-            await CompanyCreatedJobSync.confirmedPeerCounts(
-              widget.commands.enrollment,
-              widget.owner as OwnerSession,
-              creationOnly: true,
-            );
-        for (final row in await widget.commands.syncHoldings(
-          ownerSession: widget.owner as OwnerSession,
-        )) {
-          final operation = jsonDecode(row.operationBytes) as Map;
-          final lifecycle = lifecycles[(operation['body'] as Map)['user']];
-          if (row.outgoing &&
-              (creationConfirmed[row.jobId] ?? 0) == 0 &&
-              lifecycle != null) {
-            final proof = operation['authorization'] as Map;
-            if (await widget.commands.enrollment.isCompanyUserOperationHeld(
-              lifecycle.userId,
-              (proof['body'] as Map)['credential'] as int,
-            )) {
-              held.add(row.jobId);
-              if (lifecycle.disabled) heldDisabledJobs.add(row.jobId);
-            }
-          }
-        }
-      }
-      await widget.commands.requireJobRead(session, CompanyJobRead.history);
-      if (!mounted || !identical(widget.owner, session) || !session.isValid) {
-        return;
-      }
+      final holds = await _readHolds(widget.commands, session);
+      if (!canPublish()) return;
       setState(() {
         _jobs = jobs;
         _lifecycleReasons = lifecycleReasons;
@@ -170,14 +160,14 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
         _detailsAvailable = detailsAvailable;
         _createAvailable = actions.contains(CompanyJobAction.create);
         _confirmedPeers = confirmed;
-        _heldUserJobs = held;
-        _heldDisabledJobs = heldDisabledJobs;
-        _userPolicyMessage = policyMessage;
+        if (read == _holdRead) _holds = holds;
         _available = true;
         _loading = false;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || !identical(widget.owner, session)) return;
+      if (read < _lastFailedRead || (holdsOnly && read != _holdRead)) return;
+      _lastFailedRead = read;
       setState(() {
         _jobs = const [];
         _summaries = const [];
@@ -188,11 +178,66 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
             : 'Company Jobs are locked. Sign in again to verify authority.';
       });
     } finally {
-      if (mounted && !_initialLoadNotified) {
+      if (!holdsOnly && mounted && !_initialLoadNotified) {
         _initialLoadNotified = true;
         widget.onInitialLoadFinished?.call();
       }
     }
+  }
+
+  // Account changes only affect the notices. Do not replace an in-flight
+  // Job edit or publish an older list over a newer local save.
+  static Future<_JobHolds> _readHolds(
+    CompanyJobCommands commands,
+    CompanySession session,
+  ) async {
+    final lifecycles = <String, CompanyUserLifecycleStatus>{};
+    String? policyMessage;
+    try {
+      for (final user in (await commands.enrollment.listCompanyUsers()).skip(
+        1,
+      )) {
+        if (user.userId.isEmpty) {
+          throw const CompanyBootstrapRefusal('User policy unavailable');
+        }
+        final lifecycle = await commands.enrollment.userLifecycleStatus(
+          userId: user.userId,
+        );
+        if (lifecycle != null) lifecycles[user.userId] = lifecycle;
+      }
+    } on CompanyBootstrapRefusal {
+      policyMessage = 'Additional-user policy is unavailable. Owner Jobs remain readable; local owner work can continue. That user\'s work remains pending.';
+    }
+    final held = <String>{};
+    final heldDisabledJobs = <String>{};
+    if (lifecycles.values.any(
+          (state) => state.disabled || state.credentialVersion > 1,
+        ) &&
+        session is OwnerSession) {
+      final creationConfirmed = await CompanyCreatedJobSync.confirmedPeerCounts(
+        commands.enrollment,
+        session,
+        creationOnly: true,
+      );
+      for (final row in await commands.syncHoldings(ownerSession: session)) {
+        final operation = jsonDecode(row.operationBytes) as Map;
+        final lifecycle = lifecycles[(operation['body'] as Map)['user']];
+        if (row.outgoing &&
+            (creationConfirmed[row.jobId] ?? 0) == 0 &&
+            lifecycle != null) {
+          final proof = operation['authorization'] as Map;
+          if (await commands.enrollment.isCompanyUserOperationHeld(
+            lifecycle.userId,
+            (proof['body'] as Map)['credential'] as int,
+          )) {
+            held.add(row.jobId);
+            if (lifecycle.disabled) heldDisabledJobs.add(row.jobId);
+          }
+        }
+      }
+    }
+    await commands.requireJobRead(session, CompanyJobRead.history);
+    return (held: held, disabled: heldDisabledJobs, message: policyMessage);
   }
 
   Future<void> _create() async {
@@ -422,9 +467,9 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
               )
             : null,
       ),
-      if (_heldUserJobs.contains(job.baseJob.id))
+      if (_holds.held.contains(job.baseJob.id))
         Text(
-          'Held for attention. ${_heldDisabledJobs.contains(job.baseJob.id) ? 'Disabled-user' : 'Superseded-credential'} work has no applied peer confirmation. Original bytes and authorship are retained.',
+          'Held for attention. ${_holds.disabled.contains(job.baseJob.id) ? 'Disabled-user' : 'Superseded-credential'} work has no applied peer confirmation. Original bytes and authorship are retained.',
           key: Key('company-job-held-${job.baseJob.id}'),
         ),
       if (job.hasConflict)
@@ -546,12 +591,12 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
           const Text(
             'Jobs are saved on this installation. Use Sync Now with a verified retained peer. Confirmations describe the last successful exchange.',
           ),
-          if (_heldUserJobs.isNotEmpty)
+          if (_holds.held.isNotEmpty)
             Text(
               'Additional-user work without a prior applied confirmation is held for attention. Original Job bytes and authorship are retained; owner work can continue.',
               key: Key('company-user-held-work'),
             ),
-          if (_userPolicyMessage case final message?)
+          if (_holds.message case final message?)
             Text(message, key: const Key('company-user-policy-unavailable')),
           if (!_renameAvailable)
             const Text(
