@@ -11,7 +11,9 @@ import '../pin/pin_gate.dart';
 import 'backup_codec.dart';
 import 'backup_store.dart';
 
-typedef BackupSavePicker = Future<String?> Function({required String suggestedName});
+typedef BackupSavePicker = Future<String?> Function({
+  required String suggestedName,
+});
 typedef BackupOpenPicker = Future<String?> Function();
 
 class BackupPage extends StatefulWidget {
@@ -28,6 +30,7 @@ class BackupPage extends StatefulWidget {
   final BackupStore? store;
   final BackupSavePicker? pickSavePath;
   final BackupOpenPicker? pickOpenPath;
+
   /// Test hook. Production flushes WAL with [checkpointWalForExport].
   final Future<void> Function()? flushWal;
 
@@ -36,8 +39,8 @@ class BackupPage extends StatefulWidget {
 }
 
 class _BackupPageState extends State<BackupPage> {
-  String? _lastAt;
-  String? _lastSource;
+  late String _lastBackup;
+  int _metaRead = 0;
   var _busy = false;
   Object? _metaDb;
 
@@ -50,22 +53,26 @@ class _BackupPageState extends State<BackupPage> {
     final db = AppScope.of(context).db;
     if (identical(_metaDb, db)) return;
     _metaDb = db;
+    _lastBackup = 'Checking last backup…';
     _reloadMeta();
   }
 
   Future<void> _reloadMeta() async {
     final db = AppScope.of(context).db;
+    final read = ++_metaRead;
+    String subtitle;
     try {
       final at = await db.settingsDao.getSetting(kLastBackupAtKey);
       final source = await db.settingsDao.getSetting(kLastBackupSourceKey);
-      if (!mounted) return;
-      setState(() {
-        _lastAt = at;
-        _lastSource = source;
-      });
+      subtitle = at == null
+          ? 'No backup on this device yet'
+          : '${_formatStamp(at)} · source ${source ?? 'unknown'}';
     } catch (_) {
-      // Closed pre-restore connection; a later AppScope rebuild reloads.
+      subtitle = 'Last backup details unavailable';
     }
+    // A database replacement or a newer refresh supersedes either outcome.
+    if (!mounted || read != _metaRead) return;
+    setState(() => _lastBackup = subtitle);
   }
 
   Future<String?> _savePath() async {
@@ -141,17 +148,15 @@ class _BackupPageState extends State<BackupPage> {
         // File is already saved. Last-backup stamps are best-effort.
       }
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Backup saved')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Backup saved')));
       try {
         await _reloadMeta();
       } catch (_) {}
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backup failed: $e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Backup failed: $e')));
     } finally {
       BackupIo.end();
       if (mounted) setState(() => _busy = false);
@@ -181,8 +186,8 @@ class _BackupPageState extends State<BackupPage> {
         context,
         title: 'Restore this backup?',
         body:
-          'Replaces all catalog, jobs, warehouse locations, inventory and its '
-          'history, photos, PIN, and unfinished edits on this device with the '
+            'Replaces all catalog, jobs, warehouse locations, inventory and its '
+            'history, photos, PIN, and unfinished edits on this device with the '
             'backup from ${header.sourceDeviceId} '
             '(${_formatStamp(header.createdAt.toIso8601String())}). Cannot undo.',
         confirmLabel: 'Restore',
@@ -192,9 +197,8 @@ class _BackupPageState extends State<BackupPage> {
       if (password == null || !mounted) return;
       await scope.restoreFromBackup(fileBytes, password);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Backup restored')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Backup restored')));
       // Do not query the pre-restore connection here: restore closes it and
       // replaces AppScope. A failed meta read must not report Restore failed.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -203,9 +207,8 @@ class _BackupPageState extends State<BackupPage> {
       });
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Restore failed: $e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Restore failed: $e')));
     } finally {
       BackupIo.end();
       if (mounted) setState(() => _busy = false);
@@ -224,9 +227,6 @@ class _BackupPageState extends State<BackupPage> {
 
   @override
   Widget build(BuildContext context) {
-    final subtitle = _lastAt == null
-        ? 'No backup on this device yet'
-        : '${_formatStamp(_lastAt!)} · source ${_lastSource ?? 'unknown'}';
     return Scaffold(
       appBar: AppBar(title: const Text('Backup & restore')),
       body: ListView(
@@ -240,7 +240,7 @@ class _BackupPageState extends State<BackupPage> {
           ListTile(
             leading: const Icon(Icons.info_outline),
             title: const Text('Last backup'),
-            subtitle: Text(subtitle),
+            subtitle: Text(_lastBackup),
           ),
           ListTile(
             leading: const Icon(Icons.save_alt),
@@ -322,10 +322,7 @@ class _BackupPasswordDialogState extends State<_BackupPasswordDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('Continue'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('Continue')),
       ],
     );
   }

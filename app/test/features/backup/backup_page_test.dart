@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:wired_parts/app.dart';
 import 'package:wired_parts/data/app_database.dart';
+import 'package:wired_parts/data/daos/settings_dao.dart';
 import 'package:wired_parts/data/sqlite_file.dart';
 import 'package:wired_parts/features/backup/backup_codec.dart';
 import 'package:wired_parts/features/backup/backup_page.dart';
@@ -17,6 +18,79 @@ import 'package:wired_parts/features/shell/home_shell.dart';
 
 import '../../../tool/backup_recovery_scenario.dart';
 import 'backup_test_support.dart';
+
+class _DelayedSettings extends SettingsDao {
+  _DelayedSettings(super.db);
+
+  bool read = false;
+  bool finished = false;
+  final release = Completer<void>();
+
+  @override
+  Future<String?> getSetting(String key) async {
+    final value = await super.getSetting(key);
+    if (key == kLastBackupSourceKey && !read) {
+      read = true;
+      try {
+        await release.future;
+      } finally {
+        finished = true;
+      }
+    }
+    return value;
+  }
+}
+
+class _DelayedDatabase extends AppDatabase {
+  _DelayedDatabase() : super.forTesting(NativeDatabase.memory());
+
+  late final _settings = _DelayedSettings(this);
+
+  @override
+  _DelayedSettings get settingsDao => _settings;
+}
+
+Future<void> _showBackup(
+  WidgetTester tester,
+  AppDatabase db,
+  String? source, {
+  int year = 2026,
+}) async {
+  addTearDown(db.close);
+  const deviceId = 'backup-test-device';
+  await db.settingsDao.keepLocalDeviceId(deviceId);
+  if (source != null) {
+    await db.settingsDao.setSetting(kLastBackupAtKey, '$year-02-15T12:00:00Z');
+    await db.settingsDao.setSetting(kLastBackupSourceKey, source);
+  }
+  final pin = PinService(db.settingsDao);
+  await tester.pumpWidget(_page(db: db, pin: pin, deviceId: deviceId));
+  await tester.pumpAndSettle();
+}
+
+void _expectBusy(WidgetTester tester, bool busy) {
+  expect(BackupIo.isBusy, busy);
+  for (final icon in [Icons.save_alt, Icons.settings_backup_restore]) {
+    final tile = tester.widget<ListTile>(find.widgetWithIcon(ListTile, icon));
+    expect(tile.enabled, !busy);
+  }
+}
+
+Future<void> _cancelDialog(WidgetTester tester, String title) async {
+  final dialog = find.widgetWithText(AlertDialog, title);
+  final cancel = find
+      .descendant(
+        of: dialog,
+        matching: find.widgetWithText(TextButton, 'Cancel'),
+      )
+      .hitTestable();
+  expect(cancel, findsOneWidget);
+  await tester.tap(cancel);
+  await tester.pumpAndSettle();
+  expect(dialog, findsNothing);
+  expect(tester.takeException(), isNull);
+  _expectBusy(tester, false);
+}
 
 Widget _page({
   required AppDatabase db,
@@ -71,6 +145,65 @@ void main() {
     expect(find.textContaining('old-dev'), findsNothing);
   });
 
+  for (final fails in [false, true]) {
+    final outcome = fails ? 'error' : 'read';
+    testWidgets(
+      'last backup ignores a late $outcome from the replaced database',
+      (tester) async {
+        final previous = _DelayedDatabase();
+        await _showBackup(tester, previous, 'previous-shop', year: 2024);
+        expect(previous.settingsDao.read, isTrue);
+        final page = tester.state(find.byType(BackupPage));
+        final current = AppDatabase.forTesting(NativeDatabase.memory());
+        await _showBackup(tester, current, 'current-shop');
+        expect(tester.state(find.byType(BackupPage)), same(page));
+        expect(find.textContaining('current-shop'), findsOneWidget);
+        expect(find.textContaining('2026-02-'), findsOneWidget);
+        expect(previous.settingsDao.finished, isFalse);
+
+        if (fails) {
+          previous.settingsDao.release.completeError(StateError('closed'));
+        } else {
+          previous.settingsDao.release.complete();
+        }
+        await tester.pumpAndSettle();
+        expect(previous.settingsDao.finished, isTrue);
+        expect(find.textContaining('previous-shop'), findsNothing);
+        expect(find.textContaining('current-shop'), findsOneWidget);
+        expect(find.textContaining('2026-02-'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('last backup clears the old source through a failed refresh', (
+    tester,
+  ) async {
+    final previous = AppDatabase.forTesting(NativeDatabase.memory());
+    await _showBackup(tester, previous, 'previous-shop', year: 2024);
+    expect(find.textContaining('previous-shop'), findsOneWidget);
+    final current = _DelayedDatabase();
+    await _showBackup(tester, current, 'current-shop');
+    expect(current.settingsDao.read, isTrue);
+    expect(find.textContaining('2024-02-'), findsNothing);
+    expect(find.textContaining('previous-shop'), findsNothing);
+    expect(find.text('Checking last backup…'), findsOneWidget);
+
+    current.settingsDao.release.completeError(StateError('read interrupted'));
+    await tester.pumpAndSettle();
+    expect(current.settingsDao.finished, isTrue);
+    expect(find.text('Last backup details unavailable'), findsOneWidget);
+    expect(find.textContaining('previous-shop'), findsNothing);
+    expect(find.text('No backup on this device yet'), findsNothing);
+    expect(find.textContaining('Restore failed'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    final empty = AppDatabase.forTesting(NativeDatabase.memory());
+    await _showBackup(tester, empty, null);
+    expect(find.text('No backup on this device yet'), findsOneWidget);
+    expect(find.text('Last backup details unavailable'), findsNothing);
+  });
+
   testWidgets('password dialog cancel does not dispose controllers early', (
     tester,
   ) async {
@@ -82,19 +215,21 @@ void main() {
     await tester.pumpWidget(_page(db: db, pin: pin, deviceId: deviceId));
     await tester.pumpAndSettle();
 
+    final export = find.widgetWithIcon(ListTile, Icons.save_alt);
+    final repeat = tester.widget<ListTile>(export).onTap!;
     await tester.tap(find.byIcon(Icons.save_alt));
     await tester.pumpAndSettle();
     expect(find.text('Encrypt backup'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.save_alt), warnIfMissed: false);
-    await tester.pump();
-    expect(find.text('Encrypt backup'), findsOneWidget);
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    _expectBusy(tester, true);
+    repeat();
     await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('Encrypt backup'), findsNothing);
+    expect(find.text('Encrypt backup'), findsOneWidget);
+    expect(find.text(kBackupAlreadyInProgressMessage), findsNothing);
+    await _cancelDialog(tester, 'Encrypt backup');
     await tester.tap(find.byIcon(Icons.save_alt));
     await tester.pumpAndSettle();
     expect(find.text('Encrypt backup'), findsOneWidget);
+    await _cancelDialog(tester, 'Encrypt backup');
   });
 
   testWidgets('restore sets busy before PIN so export cannot start', (
@@ -109,16 +244,24 @@ void main() {
     await tester.pumpWidget(_page(db: db, pin: pin, deviceId: deviceId));
     await tester.pumpAndSettle();
 
+    final export = find.widgetWithIcon(ListTile, Icons.save_alt);
+    final repeat = tester.widget<ListTile>(export).onTap!;
     await tester.tap(find.byIcon(Icons.settings_backup_restore));
     await tester.pumpAndSettle();
     expect(find.text('Editor PIN'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.save_alt), warnIfMissed: false);
-    await tester.pump();
+    _expectBusy(tester, true);
+    repeat();
+    await tester.pumpAndSettle();
     expect(find.text('Editor PIN'), findsOneWidget);
     expect(find.text('Encrypt backup'), findsNothing);
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    expect(find.text(kBackupAlreadyInProgressMessage), findsNothing);
+    await _cancelDialog(tester, 'Editor PIN');
+    expect(pin.isUnlocked, isFalse);
+    await tester.tap(find.byIcon(Icons.save_alt));
     await tester.pumpAndSettle();
-    expect(find.text('Editor PIN'), findsNothing);
+    expect(find.text('Editor PIN'), findsOneWidget);
+    await _cancelDialog(tester, 'Editor PIN');
+    expect(pin.isUnlocked, isFalse);
   });
 
   testWidgets('backup page shows restore retry when recover failed', (
@@ -250,74 +393,94 @@ void main() {
     await wipe;
   });
 
-  testWidgets('restore confirmation discloses warehouse counts and history', (
-    tester,
-  ) async {
-    final directory = Directory.systemTemp.createTempSync('wp-bak-copy-scope-');
-    final codec = BackupCodec(iterations: 1000);
-    final bytes = await codec.encrypt(
-      BackupPayload(
-        createdAt: DateTime.utc(2026, 10, 20),
-        sourceDeviceId: 'synthetic-source',
-        sqliteBytes: await sqliteBytesWithSetting(
-          key: 'marker',
-          value: 'synthetic',
+  for (final decrypt in [false, true]) {
+    final name = decrypt
+        ? 'decrypt dialog cancel leaves the backup unapplied'
+        : 'restore confirmation discloses warehouse counts and history';
+    testWidgets(name, (tester) async {
+      final directory = Directory.systemTemp.createTempSync(
+        'wp-bak-copy-scope-',
+      );
+      final codec = BackupCodec(iterations: 1000);
+      final bytes = await codec.encrypt(
+        BackupPayload(
+          createdAt: DateTime.utc(2026, 10, 20),
+          sourceDeviceId: 'synthetic-source',
+          sqliteBytes: await sqliteBytesWithSetting(
+            key: 'marker',
+            value: 'synthetic',
+          ),
+          photos: const {},
         ),
-        photos: const {},
-      ),
-      'synthetic-password',
-    );
-    final backup = File(p.join(directory.path, 'synthetic.wpbackup'))
-      ..writeAsBytesSync(bytes);
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(() async {
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.runAsync(() async {
-        await db.close();
-        await directory.delete(recursive: true);
+        'synthetic-password',
+      );
+      final backup = File(p.join(directory.path, 'synthetic.wpbackup'))
+        ..writeAsBytesSync(bytes);
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.runAsync(() async {
+          await db.close();
+          await directory.delete(recursive: true);
+        });
       });
-    });
-    final id = await db.settingsDao.ensureDeviceId();
-    final pin = PinService(db.settingsDao);
+      final id = await db.settingsDao.ensureDeviceId();
+      final pin = PinService(db.settingsDao);
+      var restores = 0;
 
-    await tester.pumpWidget(
-      AppScope(
-        db: db,
-        pin: pin,
-        deviceId: id,
-        wipeLocalData: () async {},
-        restoreFromBackup: (_, _) async {},
-        child: MaterialApp(
-          home: BackupPage(
-            codec: codec,
-            pickOpenPath: () async => backup.path,
+      await tester.pumpWidget(
+        AppScope(
+          db: db,
+          pin: pin,
+          deviceId: id,
+          wipeLocalData: () async {},
+          restoreFromBackup: (_, _) async {
+            restores++;
+          },
+          child: MaterialApp(
+            home: BackupPage(
+              codec: codec,
+              pickOpenPath: () async => backup.path,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(BackupIo.isBusy, isFalse);
-    await tester.tap(find.text('Restore encrypted backup'));
-    final dialogWait = Stopwatch()..start();
-    while (find.text('Restore this backup?').evaluate().isEmpty &&
-        dialogWait.elapsed < const Duration(seconds: 3)) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 25)),
       );
-      await tester.pump();
-    }
-    if (find.text('Restore this backup?').evaluate().isEmpty) {
-      debugDumpApp();
-    }
+      await tester.pumpAndSettle();
+      expect(BackupIo.isBusy, isFalse);
+      await tester.tap(find.text('Restore encrypted backup'));
+      final dialogWait = Stopwatch()..start();
+      while (find.text('Restore this backup?').evaluate().isEmpty &&
+          dialogWait.elapsed < const Duration(seconds: 3)) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      if (find.text('Restore this backup?').evaluate().isEmpty) {
+        debugDumpApp();
+      }
 
-    expect(find.text('Restore this backup?'), findsOneWidget);
-    expect(
-      find.textContaining('warehouse locations, inventory and its history'),
-      findsOneWidget,
-    );
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
-    await tester.pumpAndSettle();
-  });
+      expect(find.text('Restore this backup?'), findsOneWidget);
+      expect(
+        find.textContaining('warehouse locations, inventory and its history'),
+        findsOneWidget,
+      );
+      await tester.pumpAndSettle();
+      _expectBusy(tester, true);
+      if (decrypt) {
+        await tester.tap(
+          find.widgetWithText(TextButton, 'Restore').hitTestable(),
+        );
+        await tester.pumpAndSettle();
+        _expectBusy(tester, true);
+        await _cancelDialog(tester, 'Decrypt backup');
+      } else {
+        await _cancelDialog(tester, 'Restore this backup?');
+      }
+      expect(restores, 0);
+      expect(find.text('Backup restored'), findsNothing);
+    });
+  }
 
   for (final invalidProfile in ['missing', 'mismatched', 'multiple']) {
     testWidgets(
