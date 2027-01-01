@@ -27,6 +27,42 @@ Future<void> _enter(WidgetTester tester, Finder field, String value) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _searchWallPlates(
+  WidgetTester tester, {
+  required bool openBeforeSearch,
+}) async {
+  final search = find.byWidgetPredicate(
+    (widget) =>
+        widget is TextField && widget.decoration?.hintText == 'Search the tree',
+  );
+  final folder = find.text('Wall plates');
+  final stock = find.text('Fixture stock items');
+  final black = find.text('black · CW-1-BL');
+  final white = find.text('white · CW-1-WH');
+  expect(folder, findsOneWidget);
+  expect(stock, findsNothing);
+  if (openBeforeSearch) {
+    await tester.tap(folder);
+    await tester.pumpAndSettle();
+    expect(stock, findsOneWidget);
+  }
+
+  await _enter(tester, search, 'CW-1-BL');
+  expect(black.hitTestable(), findsOneWidget);
+  expect(white, findsNothing);
+  await tester.tap(folder);
+  await tester.pumpAndSettle();
+  expect(black, findsNothing);
+
+  await _enter(tester, search, 'CW-1-WH');
+  expect(white.hitTestable(), findsOneWidget);
+  expect(black, findsNothing);
+  await _enter(tester, search, '');
+  expect(folder, findsOneWidget);
+  expect(stock, openBeforeSearch ? findsOneWidget : findsNothing);
+  expect(white, findsNothing);
+}
+
 Future<void> _save(WidgetTester tester) async {
   await tester.tap(find.widgetWithText(TextButton, 'Save'));
   await tester.pumpAndSettle();
@@ -133,22 +169,28 @@ void main() {
       expect(jobs.where((job) => job.status == 'archived'), hasLength(2));
       await tester.tap(find.text('Catalog'));
       await tester.pumpAndSettle();
-      final search = find.byWidgetPredicate(
-        (widget) =>
-            widget is TextField &&
-            widget.decoration?.hintText == 'Search the tree',
-      );
-      await _enter(tester, search, 'CW-1-BL');
-      expect(find.textContaining('CW-1-BL'), findsWidgets);
-      expect(find.textContaining('CW-1-WH'), findsNothing);
-      await _enter(tester, search, 'CW-1-WH');
-      expect(find.textContaining('CW-1-WH'), findsWidgets);
-      expect(find.textContaining('CW-1-BL'), findsNothing);
+      final before = await workspace.publicBusinessDigest();
+      await _searchWallPlates(tester, openBeforeSearch: true);
+      expect(await workspace.publicBusinessDigest(), before);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets('mock shop Job picker reveals a new match after collapse', (
+    tester,
+  ) async {
+    _prepareView(tester);
+    final before = await workspace.publicBusinessDigest();
+    await _openEditor(tester, workspace, fixture, custom: false);
+    await tester.tap(find.text('Pick from catalog tree'));
+    await tester.pumpAndSettle();
+    await _searchWallPlates(tester, openBeforeSearch: false);
+    expect(await workspace.publicBusinessDigest(), before);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
 
   testWidgets(
     'SCN-025 rejects typed negative requested, shop and split quantities',
