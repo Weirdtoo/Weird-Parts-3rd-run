@@ -77,11 +77,12 @@ jobs:
           from pathlib import Path
 
           # Linux triage stays in #184. Keep native harnesses and Wi-Fi binding
-          # separate. Company coverage here is limited to offline domain checks.
+          # separate. Company coverage here is limited to offline domain and widget tests.
           company = set("""
               company_bootstrap_preflight company_job_action company_job_details_inventory
               company_job_details_security company_job_lifecycle_inventory
               company_job_lifecycle_migration company_job_name company_job_read
+              company_job_title_input
               company_user_collection company_user_schema company_user_state_codec join_proof_verifier
           """.split())
           tests = set(Path("test").rglob("*_test.dart"))
