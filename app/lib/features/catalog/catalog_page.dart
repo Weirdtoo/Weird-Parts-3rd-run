@@ -296,6 +296,7 @@ class _CatalogPageState extends State<CatalogPage> {
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
                 : CatalogTreeView(
+                    key: ValueKey(_searchController.text.trim().toLowerCase()),
                     nodes: items,
                     mode: CatalogTreeMode.editor,
                     expandAll: searching,

@@ -82,6 +82,7 @@ class _PickerSheetState extends State<_PickerSheet> {
           ),
           Expanded(
             child: CatalogTreeView(
+              key: ValueKey(_search.text.trim().toLowerCase()),
               nodes: nodes,
               mode: CatalogTreeMode.picker,
               expandAll: _search.text.trim().isNotEmpty,
