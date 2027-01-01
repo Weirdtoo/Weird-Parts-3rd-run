@@ -303,6 +303,7 @@ class _WiredPartsAppState extends State<WiredPartsApp>
     AppDatabase? next;
     InstallationRestoreIntent? intent;
     var replacementReturned = false;
+    var retriedActivation = false;
     try {
       await widget.beforeRestore?.call();
       final payload = await load();
@@ -336,9 +337,22 @@ class _WiredPartsAppState extends State<WiredPartsApp>
       next = widget.reopenDatabase?.call() ?? AppDatabase();
       if (widget.installation case final installation?) {
         if (installation.readiness != InstallationReadiness.unsupported) {
-          await installation.reconcile(next);
-          if (installation.readiness != InstallationReadiness.ready) {
-            throw StateError('Restored installation binding needs recovery');
+          try {
+            await installation.reconcile(next);
+            if (installation.readiness != InstallationReadiness.ready) {
+              throw StateError('Restored installation binding needs recovery');
+            }
+          } catch (_) {
+            // Startup can finish a transiently interrupted activation. Only
+            // this restore's verified target can take the normal success path.
+            retriedActivation = true;
+            await installation.start(next);
+            if (intent == null ||
+                installation.readiness != InstallationReadiness.ready ||
+                await next.settingsDao.getSetting(kInstallationBindingKey) !=
+                    intent.binding) {
+              rethrow;
+            }
           }
         }
       }
@@ -371,6 +385,9 @@ class _WiredPartsAppState extends State<WiredPartsApp>
         next ??= widget.reopenDatabase?.call() ?? AppDatabase();
         if (!replacementReturned && intent != null) {
           try {
+            // Opening the lazy database can finish rolling back the swap.
+            // Check the marker afterwards, then verify the old binding in abort.
+            await requireLegacyBusinessStore(next);
             if (!await BackupStore(supportDir: widget.reset.supportDir)
                 .hasInterruptedRestore()) {
               await widget.installation!.abortBusinessRestore(next, intent);
@@ -379,7 +396,7 @@ class _WiredPartsAppState extends State<WiredPartsApp>
             // An uncertain replacement keeps its pending security intent.
           }
         }
-        await widget.installation?.start(next);
+        if (!retriedActivation) await widget.installation?.start(next);
         if (mounted) {
           setState(() => _bindLive(next!, keepDeviceId));
         }

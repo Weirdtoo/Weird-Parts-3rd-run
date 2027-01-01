@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:drift/drift.dart' show LazyDatabase;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
@@ -15,6 +16,8 @@ import 'package:wired_parts/features/backup/backup_codec.dart';
 import 'package:wired_parts/features/pin/pin_service.dart';
 import 'package:wired_parts/features/installation/installation_security.dart';
 import 'package:wired_parts/features/jobs/jobs_repository.dart';
+import 'package:wired_parts/features/nearby/nearby_protocol.dart'
+    show kLastNearbyAtKey, kLastNearbyPeerKey;
 import 'package:wired_parts/features/reset/local_data_reset.dart';
 
 class FakeSecureStore implements InstallationSecureStore {
@@ -279,6 +282,208 @@ void main() {
       await tester.runAsync(scope.db.close);
     },
   );
+
+  for (final fault in [
+    'completed rollback',
+    'unresolved rollback',
+    'transient activation failure',
+    'persistent activation failure',
+    'another restore becomes ready',
+  ]) {
+    testWidgets('app restore outcome after $fault', (tester) async {
+      final rollback = fault.endsWith('rollback');
+      final directory = temporary();
+      final sourceDirectory = temporary();
+      final marker = File(p.join(directory.path, kRestoreSwapMarkerName));
+      final file = File(p.join(directory.path, kSqliteFileName));
+      final store = FakeSecureStore();
+      final local = security(store);
+      final db = open(directory);
+      var live = db;
+      addTearDown(() => live.close());
+      late BackupPayload payload;
+      late String id;
+      late String oldBinding;
+      await tester.runAsync(() async {
+        final source = open(sourceDirectory);
+        await source.settingsDao.ensureDeviceId();
+        await source.settingsDao.setSetting('marker', 'new shop');
+        await source.close();
+        payload = BackupPayload(
+          createdAt: DateTime.utc(2026),
+          sourceDeviceId: 'foreign',
+          sqliteBytes: await File(p.join(sourceDirectory.path, kSqliteFileName))
+              .readAsBytes(),
+          photos: const {},
+        );
+        await local.start(db);
+        await addSecurityFloor(store, local, db);
+        id = await db.settingsDao.ensureDeviceId();
+        oldBinding = (await db.settingsDao.getSetting(
+          kInstallationBindingKey,
+        ))!;
+        await db.settingsDao.setSetting('marker', 'old shop');
+      });
+      final identity = local.identity!;
+      final floors = local.knownSecurityFloors;
+      var attempts = 0;
+      String? supersededBinding;
+      InstallationRestoreIntent? successor;
+      if (!rollback) {
+        store.beforeCas = (namespace, bytes) async {
+          if (jsonDecode(utf8.decode(bytes))['activation'] == 'active') {
+            attempts++;
+            if (fault == 'another restore becomes ready') {
+              // Complete the first activation through another handle, then
+              // advance the receiving generation before the caller retries.
+              store.beforeCas = null;
+              supersededBinding = await live.settingsDao.getSetting(
+                kInstallationBindingKey,
+              );
+              final other = security(store);
+              await other.start(live);
+              successor = await other.prepareBusinessRestore(live);
+              await live.settingsDao.setSetting(
+                kInstallationBindingKey,
+                successor!.binding,
+              );
+              await live.settingsDao.setSetting('marker', 'later shop');
+              await other.reconcile(live);
+            }
+            if (attempts == 1 || fault.startsWith('persistent')) {
+              throw PlatformException(code: 'installation_unavailable');
+            }
+          }
+        };
+      }
+      var opens = 0;
+      var recoveredFile = false;
+      AppDatabase reopen() {
+        opens++;
+        final interrupted = rollback && opens == 1;
+        if (interrupted) {
+          // Recreate the on-disk state at the reopen boundary. Only the lazy
+          // database opener may finish this rollback.
+          file.renameSync(p.join(directory.path, kSqliteRestoreBakName));
+          marker.writeAsStringSync(kRestoreSwapMarkerRollbackSqlite);
+        }
+        return live = AppDatabase.forTesting(
+          LazyDatabase(() async {
+            final resolved = resolveSqliteFile(supportDir: directory);
+            if (interrupted) {
+              recoveredFile = file.existsSync() && !marker.existsSync();
+              if (fault == 'unresolved rollback') {
+                marker.writeAsStringSync(kRestoreSwapMarkerRollbackSqlite);
+              }
+            }
+            return NativeDatabase(resolved);
+          }),
+        );
+      }
+
+      Future<void> mount({required bool failStaging}) async {
+        await tester.pumpWidget(
+          WiredPartsApp(
+            db: live,
+            pin: PinService(live.settingsDao),
+            deviceId: id,
+            installation: local,
+            reopenDatabase: reopen,
+            failDeviceProfileWrite: failStaging,
+            reset: LocalDataReset(
+              supportDir: directory,
+              documentsDir: directory,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      AppScope scope() => tester.widget<AppScope>(find.byType(AppScope));
+      await mount(failStaging: rollback);
+      final initial = scope();
+      Object? outcome;
+      await tester.runAsync(() async {
+        try {
+          await initial.restoreFromPayload!(payload);
+        } catch (error) {
+          outcome = error;
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(opens, 1);
+      expect(scope().db, same(live));
+      expect(local.identity!.id, identity.id);
+      expect(local.identity!.publicKey, identity.publicKey);
+      expect(local.knownSecurityFloors, floors);
+      expect(marker.existsSync(), fault == 'unresolved rollback');
+      Future<String?> read(String key) =>
+          tester.runAsync<String?>(() => live.settingsDao.getSetting(key));
+      String activation() =>
+          jsonDecode(
+                utf8.decode(store.states[local.namespace]!.bytes),
+              )['activation']
+              as String;
+
+      if (rollback) {
+        expect(outcome, isA<BackupFormatException>());
+        expect(recoveredFile, isTrue);
+        expect(await read('marker'), 'old shop');
+        expect(await read(kInstallationBindingKey), oldBinding);
+        expect(await read(kLastNearbyPeerKey), isNull);
+        if (fault == 'unresolved rollback') {
+          expect(activation(), 'pending');
+          expect(local.readiness, InstallationReadiness.needsRecovery);
+          return;
+        }
+        expect(activation(), 'active');
+        expect(local.readiness, InstallationReadiness.ready);
+        await mount(failStaging: false);
+        await tester.runAsync(() => scope().restoreFromPayload!(payload));
+        await tester.pumpAndSettle();
+        expect(opens, 2);
+      } else if (fault == 'another restore becomes ready') {
+        expect(attempts, 1);
+        expect(outcome, isA<PlatformException>());
+        expect(activation(), 'active');
+        expect(local.readiness, InstallationReadiness.ready);
+        expect(supersededBinding, isNotNull);
+        expect(successor!.binding, isNot(supersededBinding));
+        expect(await read(kInstallationBindingKey), successor!.binding);
+        expect(await read('marker'), 'later shop');
+        expect(await read(kLastNearbyPeerKey), isNull);
+        expect(await read(kLastNearbyAtKey), isNull);
+        return;
+      } else {
+        expect(attempts, 2);
+        if (fault.startsWith('persistent')) {
+          expect(outcome, isA<PlatformException>());
+          expect(activation(), 'pending');
+          expect(local.readiness, InstallationReadiness.unavailable);
+          expect(await read(kLastNearbyPeerKey), isNull);
+          return;
+        }
+        expect(activation(), 'active');
+        expect(local.readiness, InstallationReadiness.ready);
+        expect(outcome, isNull);
+      }
+      expect(scope().db, same(live));
+      expect(local.readiness, InstallationReadiness.ready);
+      expect(await read('marker'), 'new shop');
+      expect(await read(kLastNearbyPeerKey), payload.sourceDeviceId);
+      expect(await read(kLastNearbyAtKey), payload.createdAt.toIso8601String());
+      final current = await read(kInstallationBindingKey);
+      expect(current, isNot(oldBinding));
+      expect(
+        jsonDecode(current!)['store'],
+        local.receivingStoreGeneration!.value,
+      );
+      expect(local.identity!.id, identity.id);
+      expect(local.identity!.publicKey, identity.publicKey);
+      expect(local.knownSecurityFloors, floors);
+      expect(await tester.runAsync(live.settingsDao.ensureDeviceId), id);
+    });
+  }
 
   testWidgets(
     'staged restore failure through app callback explicitly retains prior ready identity',
