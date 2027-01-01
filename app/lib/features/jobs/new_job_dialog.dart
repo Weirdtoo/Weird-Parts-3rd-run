@@ -233,6 +233,11 @@ class _NewJobDialogState extends State<NewJobDialog> {
       if (!didPop) _leave(LeaveIntent.back);
     },
     child: AlertDialog(
+      // Give the actions room to share a row and keep the name and draft
+      // status in view when the keyboard reduces the available height.
+      insetPadding: MediaQuery.viewInsetsOf(context).bottom > 0
+          ? const EdgeInsets.all(12)
+          : null,
       title: const Text('New job'),
       content: SizedBox(
         width: 420,
