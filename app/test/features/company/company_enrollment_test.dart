@@ -1552,7 +1552,16 @@ void main() {
       store.afterPublish = () async {
         throw StateError('simulated reply loss after complete write');
       };
-      await expectLater(create(first), throwsA(isA<StateError>()));
+      await expectLater(
+        create(first),
+        throwsA(
+          isA<CompanyBootstrapRefusal>().having(
+            (error) => error.message,
+            'message',
+            'Could not confirm the recovery file. Keep any file already saved and choose a new filename.',
+          ),
+        ),
+      );
       final firstBytes = await first.readAsBytes();
       final pending = jsonDecode(
         utf8.decode(store.states[companyCustodyNamespace(namespace)]!.bytes),
