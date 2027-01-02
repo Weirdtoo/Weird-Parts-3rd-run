@@ -47,6 +47,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   List<CompanyJobView> _jobs = const [];
   List<CompanyJobSummary> _summaries = const [];
   final _editName = TextEditingController();
+  final _nameFocus = FocusNode();
   CompanyJobView? _editing;
   RenameJob? _pendingRename;
   SetJobLifecycle? _pendingLifecycle;
@@ -75,6 +76,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   void dispose() {
     _name.dispose();
     _editName.dispose();
+    _nameFocus.dispose();
     super.dispose();
   }
 
@@ -251,6 +253,68 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
       _error = null;
     });
   }
+
+  Widget _nameField(CompanyJobView job) => ListenableBuilder(
+    listenable: Listenable.merge([_editName, _nameFocus]),
+    builder: (context, _) {
+      final pending = _pendingRename;
+      final editable = !_busy && pending == null;
+      final draft = _editName.text;
+      final selection = _editName.selection;
+      final selected =
+          editable &&
+          _nameFocus.hasFocus &&
+          draft.isNotEmpty &&
+          selection.start == 0 &&
+          selection.end == draft.length;
+      // A retry uses the name in the original request, including its trimming.
+      final name = pending?.name ?? draft.trim();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const Key('company-job-edit-name'),
+            controller: _editName,
+            focusNode: _nameFocus,
+            enabled: editable,
+            maxLength: kCompanyJobNameLimit,
+            decoration: InputDecoration(
+              labelText: 'New Job name',
+              suffixIcon: editable && draft.isNotEmpty
+                  ? IconButton(
+                      tooltip: 'Select entire Job name',
+                      icon: const Icon(Icons.select_all),
+                      onPressed: () {
+                        if (!mounted ||
+                            !widget.owner.isValid ||
+                            !identical(job, _editing) ||
+                            _busy ||
+                            _pendingRename != null ||
+                            _editName.text != draft) {
+                          return;
+                        }
+                        _nameFocus.requestFocus();
+                        _editName.selection = TextSelection(
+                          baseOffset: 0,
+                          extentOffset: draft.length,
+                        );
+                      },
+                    )
+                  : null,
+            ),
+          ),
+          if (selected) const Text('Entire name selected'),
+          Text(
+            name.isEmpty
+                ? 'Enter a Job name'
+                : pending == null
+                ? 'Name to save · $name'
+                : 'Name submitted · $name',
+          ),
+        ],
+      );
+    },
+  );
 
   Future<void> _saveName() async {
     final owner = widget.owner;
@@ -561,13 +625,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
             Text(
               _editing!.hasConflict ? 'Resolve name conflict' : 'Edit Job name',
             ),
-            TextField(
-              key: const Key('company-job-edit-name'),
-              controller: _editName,
-              enabled: !_busy && _pendingRename == null,
-              maxLength: kCompanyJobNameLimit,
-              decoration: const InputDecoration(labelText: 'New Job name'),
-            ),
+            _nameField(_editing!),
             FilledButton(
               key: Key(
                 _pendingRename == null

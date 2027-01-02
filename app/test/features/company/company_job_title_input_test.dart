@@ -11,12 +11,18 @@ import 'package:wired_parts/features/job_line_commands/job_line_commands.dart'
 import 'company_job_name_test.dart' show NameFixture;
 import 'company_jobs_widget_test.dart' show waitForWidget;
 
+enum _Replacement { keyboard, accessibility, selectName }
+
 void main() {
-  for (final useSemantics in [false, true]) {
+  for (final route in _Replacement.values) {
     testWidgets(
-      useSemantics
-          ? 'Job title accessibility replacement removes an appended prefix'
-          : 'Job title keyboard replacement preserves only the selected edit',
+      switch (route) {
+        _Replacement.keyboard =>
+          'Job title keyboard replacement preserves only the selected edit',
+        _Replacement.accessibility =>
+          'Job title accessibility replacement removes an appended prefix',
+        _Replacement.selectName => 'Select entire Job name replaces the visible title from a collapsed caret',
+      },
       (tester) async {
         final f = (await tester.runAsync(NameFixture.create))!;
         addTearDown(f.close);
@@ -49,6 +55,8 @@ void main() {
         );
         final state = tester.state<EditableTextState>(editable);
         final controller = tester.widget<TextField>(field).controller!;
+        final select = find.byTooltip('Select entire Job name');
+        final selectedNotice = find.text('Entire name selected');
 
         void expectDraft(String value) {
           expect(controller.text, value);
@@ -57,11 +65,24 @@ void main() {
         }
 
         expectDraft('Baseline');
-        if (useSemantics) {
+        if (route == _Replacement.selectName) {
+          await tester.enterText(field, '');
+          await tester.pumpAndSettle();
+          expect(select, findsNothing);
+          expect(find.text('Enter a Job name'), findsOneWidget);
+          expect(selectedNotice, findsNothing);
+          await tester.enterText(field, 'Baseline');
+          await tester.pumpAndSettle();
+        }
+        if (route == _Replacement.accessibility) {
           // Reproduce the combined text seen before the Mac replacement.
           await tester.enterText(field, 'Baseline$replacement');
           await tester.pumpAndSettle();
           expectDraft('Baseline$replacement');
+          expect(
+            find.text('Name to save · Baseline$replacement'),
+            findsOneWidget,
+          );
           tester.semantics.performAction(
             find.semantics.byValue('Baseline$replacement'),
             SemanticsAction.setText,
@@ -77,24 +98,53 @@ void main() {
           expect(state.widget.focusNode.hasFocus, isTrue);
           expect(controller.selection.isCollapsed, isTrue);
           expect(controller.selection.baseOffset, 'Baseline'.length);
-          await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
-          try {
-            await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
-          } finally {
-            await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+          expect(selectedNotice, findsNothing);
+          if (route == _Replacement.keyboard) {
+            await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+            try {
+              await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+            } finally {
+              await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+            }
+          } else {
+            expect(select.hitTestable(), findsOneWidget);
+            await tester.tap(select);
           }
-          await tester.pump();
+          await tester.pumpAndSettle();
           expectDraft('Baseline');
+          expect(state.widget.focusNode.hasFocus, isTrue);
+          expect(selectedNotice, findsOneWidget);
           final selected = controller.value;
           expect(selected.selection.textInside(selected.text), 'Baseline');
+          final input = route == _Replacement.selectName
+              ? '  $replacement  '
+              : replacement;
           tester.testTextInput.updateEditingValue(
-            selected.replaced(selected.selection, replacement),
+            selected.replaced(selected.selection, input),
           );
+          // replaced() maps the old selection onto the new text. Check that
+          // range before simulating the caret at the end of ordinary input.
+          await tester.pumpAndSettle();
+          expectDraft(input);
+          expect(controller.selection.textInside(input), input);
+          expect(selectedNotice, findsOneWidget);
+          tester.testTextInput.updateEditingValue(
+            controller.value.copyWith(
+              selection: TextSelection.collapsed(offset: input.length),
+            ),
+          );
+          await tester.pump();
+          expect(controller.selection.isCollapsed, isTrue);
+          expect(controller.selection.baseOffset, input.length);
         }
 
         await tester.pumpAndSettle();
         await tester.ensureVisible(save);
-        expectDraft(replacement);
+        expectDraft(
+          route == _Replacement.selectName ? '  $replacement  ' : replacement,
+        );
+        expect(selectedNotice, findsNothing);
+        expect(find.text('Name to save · $replacement'), findsOneWidget);
         expect(save.hitTestable(), findsOneWidget);
         await tester.runAsync(() => tester.tap(save));
         await waitForWidget(
