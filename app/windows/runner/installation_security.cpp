@@ -75,6 +75,8 @@ std::string Namespace(const Map& map) {
           c == '.' || c == '_' || c == '-')) throw Failure("installation_invalid_argument");
   }
   if (value != "production" && value != "production.company-custody" &&
+      value != "production.desktop-grants" &&
+      value != "production.desktop-head" &&
       !IsIndexedCompanyNamespace(value, "production.company-user-", 2) &&
       !IsIndexedCompanyNamespace(value, "production.peer-intro-", 128)) {
     if (value.rfind("synthetic.", 0) != 0 || value.size() <= 10 ||

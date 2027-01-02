@@ -44,6 +44,8 @@ const kCompanyUserProfile = 'company.users.collection@1';
 String companyUserNamespace(String baseNamespace, {int slot = 1}) {
   validateInstallationNamespace(baseNamespace);
   if (baseNamespace.endsWith('.company-custody') ||
+      baseNamespace.endsWith('.desktop-grants') ||
+      baseNamespace.endsWith('.desktop-head') ||
       RegExp(r'\.(company-user|peer-intro)-[1-9][0-9]*$')
           .hasMatch(baseNamespace)) {
     throw ArgumentError.value(baseNamespace, 'baseNamespace');
@@ -1892,7 +1894,26 @@ extension CompanyUsers on CompanyEnrollment {
     return mismatch == 0;
   }
 
-  Future<CompanySession> signInUser(String userId, String pin) async {
+  Future<CompanySession> signInUser(
+    String userId,
+    String pin, {
+    DesktopSignIn? connect,
+  }) async {
+    if (connect == null) return _authenticateUser(userId, pin);
+    connect._begin(this, userId);
+    try {
+      final session = await _authenticateUser(userId, pin);
+      if (connect._pending && session.identity.userId == userId) {
+        connect._authenticated = session;
+      }
+      return session;
+    } catch (_) {
+      connect._access.decline(connect);
+      rethrow;
+    }
+  }
+
+  Future<CompanySession> _authenticateUser(String userId, String pin) async {
     final releasing = signOut();
     final epoch = _authenticationEpoch;
     await releasing;

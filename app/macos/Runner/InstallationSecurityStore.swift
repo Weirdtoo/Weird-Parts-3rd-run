@@ -56,6 +56,8 @@ struct InstallationSecurityNamespace {
       throw StoreError.invalidArgument
     }
     if rawValue != "production" && rawValue != "production.company-custody"
+      && rawValue != "production.desktop-grants"
+      && rawValue != "production.desktop-head"
       && !Self.isIndexedCompanyNamespace(rawValue, prefix: "production.company-user-", maximum: 2)
       && !Self.isIndexedCompanyNamespace(rawValue, prefix: "production.peer-intro-", maximum: 128) {
       let prefix = "synthetic."

@@ -543,6 +543,13 @@ enum CompanyJobRead { summary, history }
 /// Only the live list fields. No raw Job row, graph, or operation history.
 typedef CompanyJobSummary = ({String id, String displayName});
 
+/// Only the command committing a new receipt can authorize its attribution.
+final class DesktopCreateCommit {
+  DesktopCreateCommit._(this.access, this.receiptKey);
+  final DesktopJobSession access;
+  final String receiptKey;
+}
+
 class CompanyJobCommands {
   CompanyJobCommands({
     required this.enrollment,
@@ -560,11 +567,30 @@ class CompanyJobCommands {
   Future<JobLineCommandReceipt> createJob(
     CreateJob command, {
     required CompanySession ownerSession,
+  }) async => (await _createJob(command, ownerSession, null)).receipt;
+
+  Future<DesktopJobStatus> createDesktopJob(
+    CreateJob command, {
+    required CompanySession ownerSession,
+    required DesktopJobSession access,
   }) async {
+    final result = await _createJob(command, ownerSession, access);
+    return result.replayed
+        ? DesktopJobStatus.replayed
+        : DesktopJobStatus.applied;
+  }
+
+  Future<({JobLineCommandReceipt receipt, bool replayed})> _createJob(
+    CreateJob command,
+    CompanySession ownerSession,
+    DesktopJobSession? access,
+  ) async {
     if (_db.hasCallerTransaction) {
       throw const JobLineRefusal('command must own its top-level transaction');
     }
     return ownerSession.runLocalCommand(() async {
+      if (access != null) await access.requireCurrent(enrollment, ownerSession);
+      var replayed = false;
       var session = await enrollment.issueCreateJobAssertion(command);
       session.validateLiveOwner(ownerSession);
       CompanyCommandIntent? intent;
@@ -576,6 +602,9 @@ class CompanyJobCommands {
             [kInstallationBindingKey],
           );
           session = await enrollment.issueCreateJobAssertion(command);
+          if (access != null) {
+            await access.requireCurrent(enrollment, ownerSession);
+          }
           session.validateLiveOwner(ownerSession);
           final identity = _installation.identity!;
           final generation = _installation.receivingStoreGeneration!.value;
@@ -588,11 +617,20 @@ class CompanyJobCommands {
                   ))
                   .getSingleOrNull();
           if (existing != null) {
+            if (access != null) await access.verifyCreate(existing);
             final receipt = await _verifyRetry(existing, session);
             await beforeCommit?.call();
             final fresh = await enrollment.issueCreateJobAssertion(command);
             fresh.validateLiveOwner(ownerSession);
             await _verifyRetry(existing, fresh);
+            if (access != null) {
+              await access.verifyCreate(existing);
+              await access.requireCurrent(enrollment, ownerSession);
+              await ownerSession.requireCurrentAccount();
+              access.requireLive();
+              fresh.validateLiveOwner(ownerSession);
+            }
+            replayed = true;
             return receipt;
           }
           if (await (_db.select(_db.jobs)
@@ -719,8 +757,16 @@ class CompanyJobCommands {
           await (_db.update(_db.companyJobs)
                 ..where((t) => t.jobId.equals(command.jobId)))
               .write(CompanyJobsCompanion(receiptBytes: Value(receiptBytes)));
+          if (access != null) {
+            await access.recordCreate(
+              DesktopCreateCommit._(access, receiptKey),
+            );
+          }
           intent = await _installation.sealCompanyCommand(_db, intent!);
           await beforeCommit?.call();
+          if (access != null) {
+            await access.requireCurrent(enrollment, ownerSession);
+          }
           await _installation.validateHeldCompanyCommand(
             _db,
             intent!,
@@ -728,6 +774,7 @@ class CompanyJobCommands {
             expectedFloors: session._floors,
           );
           await ownerSession.requireCurrentAccount();
+          access?.requireLive();
           session.validateLiveOwner(ownerSession);
           return JobLineCommandReceipt._decode(receiptBytes);
         });
@@ -739,12 +786,14 @@ class CompanyJobCommands {
         await afterCommit?.call();
         await _installation.completeCompanyCommand(_db, intent!);
       }
-      await _authorizeJobReceipt(
-        ownerSession,
-        session,
-        CompanyJobAction.create,
-      );
-      return result;
+      Future<void> authorize() =>
+          _authorizeJobReceipt(ownerSession, session, CompanyJobAction.create);
+      if (access == null) {
+        await authorize();
+      } else {
+        await access.authorizeReply(authorize);
+      }
+      return (receipt: result, replayed: replayed);
     });
   }
 

@@ -351,7 +351,8 @@ sealed class CompanySession {
         session != sessionId) {
       throw StateError('Local company session is unavailable');
     }
-    _lastUse = _clock.elapsed;
+    // Background client requests never extend the human idle deadline.
+    if (Zone.current[_desktopCommand] == null) _lastUse = _clock.elapsed;
   }
 
   void validateAuthority(CompanyTrustAnchor trust, Map<String, int> floors) {
