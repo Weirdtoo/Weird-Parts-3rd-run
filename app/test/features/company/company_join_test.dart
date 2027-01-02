@@ -145,6 +145,8 @@ final class JoinActivationStore
   int capacityRefusalCount = 0;
   void Function(String namespace)? onRead;
   Future<void>? Function(String namespace)? beforeRead;
+  void Function(String namespace)? beforeWrite;
+  void Function(String namespace)? afterWrite;
   @override
   Future<ProtectedInstallationState?> readState(String namespace) {
     onRead?.call(namespace);
@@ -170,6 +172,7 @@ final class JoinActivationStore
     required Uint8List bytes,
   }) async {
     if (bytes.length > maximumBytes) maximumBytes = bytes.length;
+    beforeWrite?.call(namespace);
     final after = jsonDecode(utf8.decode(bytes)) as Map;
     final issuerEnrollment = after['enrollment'];
     final recipientActivation = after['activation'];
@@ -198,6 +201,7 @@ final class JoinActivationStore
       nextRevision: nextRevision,
       bytes: bytes,
     );
+    afterWrite?.call(namespace);
     if (loseNextPeerIntroductionReply && namespace.contains('.peer-intro-')) {
       loseNextPeerIntroductionReply = false;
       throw StateError('Lost protected peer introduction CAS response');
@@ -221,6 +225,9 @@ typedef OwnerDataSnapshot = ({
   List<CompanyJob> history,
   String packageSha256,
 });
+
+Future<OwnerSession> signInJoinOwner(CompanyEnrollment enrollment) =>
+    enrollment.signIn('1234');
 
 final class JoinFixture {
   JoinFixture(
@@ -288,7 +295,7 @@ final class JoinFixture {
       b,
       ae,
       be,
-      await ae.signIn('1234'),
+      await signInJoinOwner(ae),
     );
     addTearDown(fixture.closeAndCheckOwnerData);
     fixture.allowOwnerAdditions = allowOwnerAdditions;

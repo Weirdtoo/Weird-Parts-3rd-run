@@ -206,8 +206,15 @@ extension CompanyUserDisable on CompanyEnrollment {
     required OwnerSession owner,
     required String userId,
     required String requestId,
+  }) => _disableUser(owner: owner, userId: userId, requestId: requestId);
+
+  Future<CompanyUserDisableReceipt> _disableUser({
+    required OwnerSession owner,
+    required String userId,
+    required String requestId,
+    Future<void> Function()? checkDelegation,
   }) async {
-    if (db.hasCallerTransaction) {
+    if (db.hasCallerTransaction != (checkDelegation != null)) {
       throw const CompanyBootstrapRefusal(
         'User disable requires its own transaction',
       );
@@ -226,6 +233,11 @@ extension CompanyUserDisable on CompanyEnrollment {
         throw const CompanyBootstrapRefusal('User identity differs');
       }
       if (account.isCurrentState) {
+        if (checkDelegation != null) {
+          throw const CompanyBootstrapRefusal(
+            'Delegated target version changed',
+          );
+        }
         return _disableCurrentUser(owner, account, requestId);
       }
       if (account.isDisabled) {
@@ -282,10 +294,11 @@ extension CompanyUserDisable on CompanyEnrollment {
         'p': null,
         'd': [1, requestId, base64Encode(signature.bytes), latestTarget, null],
       });
-      await _writeUserAccount(
+      await _writeAuthorityChange(
         next,
         requireCurrent: () async {
           await _requireUserAdministrator(owner);
+          await checkDelegation?.call();
         },
       );
       return CompanyUserDisableReceipt._(
