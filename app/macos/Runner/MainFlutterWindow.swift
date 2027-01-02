@@ -9,8 +9,40 @@ import Network
 
 class MainFlutterWindow: NSWindow {
   private let networkDiagnostic = NearbyNetworkDiagnosticChannel()
+  @IBOutlet private weak var selectAllItem: NSMenuItem?
+  private var selectionChannel: FlutterMethodChannel?
+  private var jobNameEditor: Int?
+
+  // Leave the normal responder chain intact. AppKit can dispatch Select All
+  // to the native field editor without updating Flutter's visible selection.
+  private func selectJobName() {
+    guard let editor = jobNameEditor, isKeyWindow, NSApp.isActive,
+      attachedSheet == nil, NSApp.modalWindow == nil,
+      let field = firstResponder as? NSTextView, let view = contentView,
+      field.isDescendant(of: view),
+      !field.hasMarkedText() else { return }
+    selectionChannel?.invokeMethod("selectAll", arguments: editor)
+  }
+
+  @objc private func menuAction(_ notification: Notification) {
+    guard let item = notification.userInfo?["MenuItem"] as? NSMenuItem,
+      item === selectAllItem else { return }
+    selectJobName()
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if jobNameEditor != nil, event.type == .keyDown,
+      event.modifierFlags.intersection([.command, .control, .option, .shift, .function]) == .command,
+      event.charactersIgnoringModifiers?.lowercased() == "a" {
+      selectJobName()
+    }
+    return super.performKeyEquivalent(with: event)
+  }
 
   override func close() {
+    NotificationCenter.default.removeObserver(self, name: NSMenu.didSendActionNotification, object: nil)
+    selectionChannel?.setMethodCallHandler(nil)
+    jobNameEditor = nil
     networkDiagnostic.cancel()
     super.close()
   }
@@ -22,6 +54,21 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+
+    selectionChannel = FlutterMethodChannel(
+      name: "wired_parts/job_name_selection",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    selectionChannel?.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "setEditor" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self?.jobNameEditor = call.arguments as? Int
+      result(nil)
+    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(menuAction(_:)), name: NSMenu.didSendActionNotification,
+      object: selectAllItem?.menu)
 
     let wifiChannel = FlutterMethodChannel(
       name: "wired_parts/nearby_wifi",

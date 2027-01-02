@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
 import '../installation/installation_security.dart';
@@ -42,12 +45,22 @@ class _SessionJobsPanel extends StatefulWidget {
   State<_SessionJobsPanel> createState() => _CompanyJobsPanelState();
 }
 
-class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
+class _CompanyJobsPanelState extends State<_SessionJobsPanel>
+    with WidgetsBindingObserver {
   final _name = TextEditingController();
   List<CompanyJobView> _jobs = const [];
   List<CompanyJobSummary> _summaries = const [];
   final _editName = TextEditingController();
   final _nameFocus = FocusNode();
+  static const _macSelection = OptionalMethodChannel(
+    'wired_parts/job_name_selection',
+  );
+  static int _lastEditor = 0;
+  final _onMac = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  ModalRoute<dynamic>? _route;
+  int? _editor;
+  String? _editorDraft;
+  CompanyJobView? _editorJob;
   CompanyJobView? _editing;
   RenameJob? _pendingRename;
   SetJobLifecycle? _pendingLifecycle;
@@ -69,11 +82,33 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
   @override
   void initState() {
     super.initState();
+    if (_onMac) {
+      WidgetsBinding.instance.addObserver(this);
+      _nameFocus.addListener(_updateMacEditor);
+      _editName.addListener(_updateMacEditor);
+    }
     _load();
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_onMac) {
+      _route = ModalRoute.of(context);
+      _updateMacEditor();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _updateMacEditor();
+
+  @override
   void dispose() {
+    if (_onMac) {
+      WidgetsBinding.instance.removeObserver(this);
+      _clearMacEditor();
+    }
     _name.dispose();
     _editName.dispose();
     _nameFocus.dispose();
@@ -247,11 +282,72 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
 
   void _edit(CompanyJobView job, [String? selected]) {
     if (_busy || _pendingRename != null) return;
+    _clearMacEditor();
     setState(() {
       _editing = job;
       _editName.text = selected ?? job.displayName;
       _error = null;
     });
+  }
+
+  bool get _acceptsMacSelection =>
+      mounted &&
+      _route?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      _nameFocus.hasPrimaryFocus &&
+      _editName.value.composing.isCollapsed &&
+      widget.owner.isValid &&
+      !_busy &&
+      _pendingRename == null;
+
+  void _clearMacEditor() {
+    final editor = _editor;
+    _editor = null;
+    _editorDraft = null;
+    _editorJob = null;
+    if (editor == null || editor != _lastEditor) return;
+    _macSelection.setMethodCallHandler(null);
+    unawaited(_macSelection.invokeMethod<void>('setEditor'));
+  }
+
+  // Only an opaque generation crosses the channel. A queued Select All must
+  // never select a replacement editor, even if the text is identical.
+  void _updateMacEditor() {
+    final job = _editing;
+    final draft = _editName.text;
+    if (job == null || draft.isEmpty || !_acceptsMacSelection) {
+      _clearMacEditor();
+      return;
+    }
+    if (identical(job, _editorJob) && draft == _editorDraft) return;
+    final editor = ++_lastEditor;
+    _editor = editor;
+    _editorJob = job;
+    _editorDraft = draft;
+    _macSelection.setMethodCallHandler((call) async {
+      if (call.method == 'selectAll' &&
+          call.arguments == editor &&
+          _editor == editor &&
+          _acceptsMacSelection) {
+        _selectName(job, draft);
+      }
+      return null;
+    });
+    unawaited(_macSelection.invokeMethod<void>('setEditor', editor));
+  }
+
+  void _selectName(CompanyJobView job, String draft) {
+    if (!mounted ||
+        !widget.owner.isValid ||
+        !identical(job, _editing) ||
+        _busy ||
+        _pendingRename != null ||
+        _editName.text != draft) {
+      return;
+    }
+    _nameFocus.requestFocus();
+    final next = TextSelection(baseOffset: 0, extentOffset: draft.length);
+    if (_editName.selection != next) _editName.selection = next;
   }
 
   Widget _nameField(CompanyJobView job) => ListenableBuilder(
@@ -284,21 +380,7 @@ class _CompanyJobsPanelState extends State<_SessionJobsPanel> {
                   ? IconButton(
                       tooltip: 'Select entire Job name',
                       icon: const Icon(Icons.select_all),
-                      onPressed: () {
-                        if (!mounted ||
-                            !widget.owner.isValid ||
-                            !identical(job, _editing) ||
-                            _busy ||
-                            _pendingRename != null ||
-                            _editName.text != draft) {
-                          return;
-                        }
-                        _nameFocus.requestFocus();
-                        _editName.selection = TextSelection(
-                          baseOffset: 0,
-                          extentOffset: draft.length,
-                        );
-                      },
+                      onPressed: () => _selectName(job, draft),
                     )
                   : null,
             ),
