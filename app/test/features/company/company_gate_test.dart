@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -22,10 +23,14 @@ import 'package:wired_parts/features/nearby/nearby_protocol.dart';
 
 import 'company_join_test.dart' show JoinTestDiscovery;
 import 'company_join_widget_test.dart' show joinWidgetSignal, sendJoinLifecycle;
+import 'company_jobs_widget_test.dart' show waitForWidget;
+
+enum _SetupInterruption { beforeExport, beforeWrite, afterWrite, readback }
 
 final class _Store implements InstallationSecureStore, RecoveryFilePublisher {
   final states = <String, ProtectedInstallationState>{};
   Future<void> Function(String namespace, Uint8List bytes)? beforeCas;
+  _SetupInterruption? interruption;
   bool unavailable = false;
 
   @override
@@ -55,9 +60,17 @@ final class _Store implements InstallationSecureStore, RecoveryFilePublisher {
     Uint8List bytes,
   ) async {
     // Unit-only adapter; production uses the native single-descriptor writer.
+    if (interruption == _SetupInterruption.beforeWrite) {
+      throw PlatformException(code: 'write_failed', message: 'private-detail');
+    }
+    // Simulate a successful native reply with no readable destination.
+    if (interruption == _SetupInterruption.readback) return;
     final file = File(absolutePath);
     await file.create(exclusive: true);
     await file.writeAsBytes(bytes, flush: true);
+    if (interruption == _SetupInterruption.afterWrite) {
+      throw PlatformException(code: 'reply_lost', message: 'private-detail');
+    }
   }
 }
 
@@ -457,6 +470,153 @@ void main() {
     expect(destination.existsSync(), isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final interruption in _SetupInterruption.values) {
+    testWidgets('pending company setup resumes after ${interruption.name}', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final root = Directory.systemTemp.createTempSync('pending-create-');
+      final database = File(p.join(root.path, kSqliteFileName));
+      final original = File(p.join(root.path, 'first.wpca'));
+      final fresh = File(p.join(root.path, 'second.wpca'));
+      final store = _Store()..interruption = interruption;
+      const namespace = 'synthetic.pending-create';
+      final custody = companyCustodyNamespace(namespace);
+      final random = Random.secure();
+      final pin = List.generate(8, (_) => random.nextInt(10)).join();
+      final phrase = base64Url.encode(
+        List.generate(24, (_) => random.nextInt(256)),
+      );
+      AppDatabase open() => AppDatabase.forTesting(NativeDatabase(database));
+      var db = open();
+      addTearDown(() async {
+        await db.close();
+        root.deleteSync(recursive: true);
+      });
+      Future<void> mount(File destination, Finder ready) async {
+        final installation = InstallationSecurity(
+          store: store,
+          namespace: namespace,
+        );
+        // Reopening an active company resolves the real SQLite file path.
+        await tester.runAsync(
+          () => installation.start(db).timeout(const Duration(seconds: 15)),
+        );
+        expect(installation.readiness, InstallationReadiness.ready);
+        await tester.pumpWidget(
+          WiredPartsApp(
+            db: db,
+            pin: PinService(db.settingsDao),
+            deviceId: await db.settingsDao.ensureDeviceId(),
+            installation: installation,
+            enableCompanyBootstrap: true,
+            pickCompanyRecoveryPath: () async => destination.path,
+            reset: LocalDataReset(supportDir: root),
+          ),
+        );
+        await waitForWidget(tester, ready);
+      }
+
+      Future<void> reopen(Finder ready) async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await db.close();
+        db = open();
+        await mount(fresh, ready);
+      }
+
+      Finder field(String key) => find.byKey(Key(key));
+      Future<void> submit() async {
+        await tester.enterText(field('company-name'), 'Pending Crew');
+        await tester.enterText(field('company-pin'), pin);
+        await tester.enterText(field('recovery-passphrase'), phrase);
+        await tester.enterText(field('recovery-passphrase-confirm'), phrase);
+        await tester.tap(field('local-continuity-consent'));
+        await tester.tap(field('authority-only-consent'));
+        await tester.tap(find.text('Choose encrypted recovery file'));
+        await tester.pumpAndSettle();
+        await tester.tap(field('create-company').hitTestable());
+      }
+
+      final beforeExport = interruption == _SetupInterruption.beforeExport;
+      if (beforeExport) {
+        store.beforeCas = (name, bytes) async {
+          if (name == custody &&
+              (jsonDecode(utf8.decode(bytes)) as Map)['digest'] != null) {
+            throw PlatformException(
+              code: 'write_failed',
+              message: 'private-detail',
+            );
+          }
+        };
+      }
+      await mount(original, field('company-name'));
+      await submit();
+      await waitForWidget(tester, find.text('Finish company setup'));
+      final pending =
+          jsonDecode(utf8.decode(store.states[custody]!.bytes)) as Map;
+      expect(pending['status'], 'pending');
+      expect(pending['digest'] != null, !beforeExport);
+      final fact = await db.select(db.companyAuthorityFacts).getSingle();
+      expect(fact.companyId, pending['company']);
+      expect(
+        original.existsSync(),
+        interruption == _SetupInterruption.afterWrite,
+      );
+      final saved = original.existsSync() ? original.readAsBytesSync() : null;
+      const unconfirmed =
+          'Could not confirm the recovery file. Keep any file already saved and choose a new filename.';
+      const guidance =
+          'Use the same company name, administrator PIN and recovery passphrase. Choose an unused filename and select Create company to finish this setup.';
+      expect(
+        find.text(unconfirmed),
+        beforeExport ? findsNothing : findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Company creation needs recovery or a retry with the same details.',
+        ),
+        beforeExport ? findsOneWidget : findsNothing,
+      );
+      expect(find.textContaining('private-detail'), findsNothing);
+      expect(find.text(guidance), findsOneWidget);
+      expect(field('company-signout'), findsNothing);
+
+      store.interruption = null;
+      store.beforeCas = null;
+      await reopen(find.text('Finish company setup'));
+      expect(find.text('Finish company setup'), findsOneWidget);
+      expect(find.text(guidance), findsOneWidget);
+      expect(find.text(unconfirmed), findsNothing);
+      await submit();
+      await waitForWidget(tester, field('company-signout'));
+      final active =
+          jsonDecode(utf8.decode(store.states[custody]!.bytes)) as Map;
+      expect(active['status'], 'active');
+      for (final key in ['company', 'user', 'intent', 'package']) {
+        expect(active[key], pending[key]);
+      }
+      expect(fresh.lengthSync(), greaterThan(0));
+      if (saved == null) {
+        expect(original.existsSync(), isFalse);
+      } else {
+        expect(listEquals(original.readAsBytesSync(), saved), isTrue);
+        expect(listEquals(fresh.readAsBytesSync(), saved), isTrue);
+      }
+      await reopen(find.text('Company locked'));
+      expect(find.text('Company locked'), findsOneWidget);
+      expect(field('company-signout'), findsNothing);
+      await tester.enterText(field('company-signin-pin'), pin);
+      await tester.tap(field('company-signin').hitTestable());
+      await waitForWidget(tester, field('company-signout'));
+      expect(
+        await db.select(db.companyAuthorityFacts).getSingle() == fact,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
 
   testWidgets('cold pending recovery reopens on Recover and can finish', (
     tester,

@@ -741,7 +741,8 @@ class _CompanyBootstrapGateState extends State<CompanyBootstrapGate>
             ),
           if (_status == CompanyBootstrapStatus.pending)
             const Text(
-              'Enter the same company name and PIN, then select the recovery file destination to finish the pending setup.',
+              'Use the same company name, administrator PIN and recovery passphrase. '
+              'Choose an unused filename and select Create company to finish this setup.',
             ),
           if (_status == CompanyBootstrapStatus.pendingRecovery)
             const Text(

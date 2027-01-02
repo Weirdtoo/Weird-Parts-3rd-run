@@ -1844,16 +1844,29 @@ final class CompanyEnrollment {
       );
     }
     final publisher = installation.store as RecoveryFilePublisher;
+    final initialSetup = custody.recoverySource == null;
+    const unconfirmed = CompanyBootstrapRefusal(
+      'Could not confirm the recovery file. Keep any file already saved and choose a new filename.',
+    );
     try {
       await publisher.writeRecoveryFileExclusive(destination.path, fileBytes);
-    } on FileSystemException {
+    } catch (error) {
+      // A failed publication reply cannot tell us whether the file exists.
+      if (initialSetup) throw unconfirmed;
+      if (error is! FileSystemException) rethrow;
       throw const CompanyBootstrapRefusal(
         'Recovery destination appeared during export; choose a fresh destination',
       );
     }
     // A complete but unconfirmed write also remains pending. Retrying with a
     // fresh destination repeats the native durability barrier for this payload.
-    final written = await destination.readAsBytes();
+    final Uint8List written;
+    try {
+      written = await destination.readAsBytes();
+    } on FileSystemException {
+      if (!initialSetup) rethrow;
+      throw unconfirmed;
+    }
     if (hashes.sha256.convert(written).toString() != digest) {
       throw const CompanyBootstrapRefusal('Recovery package write differs');
     }
