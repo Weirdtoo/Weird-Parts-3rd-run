@@ -508,6 +508,11 @@ void main() {
       () => collision.validateSuccessor(next),
       throwsA(isA<CompanyBootstrapRefusal>()),
     );
+    // A separately signed, same-version branch is not the terminal's parent.
+    expect(
+      () => disabled.certificate.validateSuccessor(collision.certificate),
+      throwsA(isA<CompanyBootstrapRefusal>()),
+    );
   });
 
   test('real current floors apply to current epoch while original epoch-one provenance remains verifiable', () async {

@@ -595,6 +595,11 @@ class CompanyJobCommands {
             await _verifyRetry(existing, fresh);
             return receipt;
           }
+          await enrollment.requireUnreservedCreate(
+            command.jobId,
+            identity.generation.value,
+            command.requestId,
+          );
           if (await (_db.select(_db.jobs)
                         ..where((t) => t.id.equals(command.jobId)))
                       .getSingleOrNull() !=
