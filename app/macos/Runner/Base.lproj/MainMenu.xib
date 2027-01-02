@@ -338,6 +338,9 @@
                 <rect key="frame" x="0.0" y="0.0" width="800" height="600"/>
                 <autoresizingMask key="autoresizingMask"/>
             </view>
+            <connections>
+                <outlet property="selectAllItem" destination="Ruw-6m-B2m" id="ewG-3R-hJ2"/>
+            </connections>
         </window>
     </objects>
 </document>
