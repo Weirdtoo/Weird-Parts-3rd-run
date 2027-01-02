@@ -62,6 +62,8 @@ void main() {
           tester,
           find.byKey(const Key('company-job-retry-name')),
         );
+        expect(find.byTooltip('Select entire Job name'), findsNothing);
+        expect(find.text('Name submitted · Edited in UI'), findsOneWidget);
         expect(
           tester
               .widget<TextField>(find.byKey(const Key('company-job-edit-name')))
